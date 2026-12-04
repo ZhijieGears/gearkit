@@ -78,7 +78,7 @@ func TestFetchThenBuildFromTheRecord(t *testing.T) {
 	}
 }
 
-func TestFetchKeepsTheArchive(t *testing.T) {
+func TestFetchArchivesWhatTheRecipeOffers(t *testing.T) {
 	body := map[string]string{"/1": "a", "/2": "b"}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, ok := body[r.URL.Path]
@@ -91,8 +91,8 @@ func TestFetchKeepsTheArchive(t *testing.T) {
 	defer srv.Close()
 	src := filepath.Join(t.TempDir(), "sources")
 	var stdout bytes.Buffer
-	if err := Run(nil, recipe(map[string]string{"1.txt": srv.URL + "/1"}), []string{"fetch", "words", src}, &stdout); err != nil {
-		t.Fatal(err)
+	fetch := func(offered map[string]string) error {
+		return Run(nil, recipe(offered), []string{"fetch", "words", src}, &stdout)
 	}
 	record := func() string {
 		b, err := os.ReadFile(filepath.Join(src, "sources.json"))
@@ -101,26 +101,28 @@ func TestFetchKeepsTheArchive(t *testing.T) {
 		}
 		return string(b)
 	}
-	delete(body, "/1")
-	if err := Run(nil, recipe(map[string]string{"2.txt": srv.URL + "/2"}), []string{"fetch", "words", src}, &stdout); err != nil {
+	if err := fetch(map[string]string{"1.txt": srv.URL + "/1", "2.txt": srv.URL + "/2"}); err != nil {
 		t.Fatal(err)
 	}
-	if got := record(); !strings.Contains(got, `"1.txt"`) || !strings.Contains(got, `"2.txt"`) || strings.Index(got, `"1.txt"`) > strings.Index(got, `"2.txt"`) {
-		t.Fatalf("a file the source took down left the archive: %s", got)
-	}
 	both := record()
-	if err := Run(nil, recipe(map[string]string{"2.txt": srv.URL + "/2"}), []string{"fetch", "words", src}, &stdout); err != nil || record() != both {
+	if err := fetch(map[string]string{"1.txt": srv.URL + "/1", "2.txt": srv.URL + "/2"}); err != nil || record() != both {
 		t.Fatalf("an unchanged file changed the record: %v\n%s", err, record())
 	}
 	body["/2"] = "c"
-	if err := Run(nil, recipe(map[string]string{"2.txt": srv.URL + "/2", "3.txt": srv.URL + "/3"}), []string{"fetch", "words", src}, &stdout); err == nil || record() != both {
+	if err := fetch(map[string]string{"1.txt": srv.URL + "/1", "2.txt": srv.URL + "/2", "3.txt": srv.URL + "/3"}); err == nil || record() != both {
 		t.Fatalf("a failed fetch changed the archive: %v", err)
 	}
 	if b, err := os.ReadFile(filepath.Join(src, "2.txt")); err != nil || string(b) != "b" {
 		t.Fatalf("a failed fetch wrote a file: %q %v", b, err)
 	}
-	if err := Run(nil, recipe(map[string]string{"2.txt": srv.URL + "/2"}), []string{"fetch", "words", src}, &stdout); err != nil || record() == both {
-		t.Fatalf("a changed file kept its old record: %v", err)
+	if err := fetch(map[string]string{"2.txt": srv.URL + "/2"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := record(); strings.Contains(got, `"1.txt"`) || got == both {
+		t.Fatalf("the record kept a file no longer offered or an old sha256:\n%s", got)
+	}
+	if _, err := os.Stat(filepath.Join(src, "1.txt")); !os.IsNotExist(err) {
+		t.Fatalf("a file no longer offered stayed in the archive: %v", err)
 	}
 }
 
@@ -180,5 +182,27 @@ func TestReleaseChecksTheManifest(t *testing.T) {
 	}
 	if err := Run(nil, r, []string{"release", "words", gpk}, &stdout); err == nil {
 		t.Fatal("a manifest without the table passed")
+	}
+}
+
+func TestSnapshot(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("a")) }))
+	defer srv.Close()
+	r := recipe(map[string]string{"words.txt": srv.URL})
+	snap := r["words"]
+	snap.Snapshot = true
+	r["words"] = snap
+	tmp := t.TempDir()
+	src, out := filepath.Join(tmp, "sources"), filepath.Join(tmp, "out")
+	var stdout bytes.Buffer
+	for _, args := range [][]string{{"fetch", "words", src}, {"build", "words", src, out}} {
+		if err := Run(nil, r, args, &stdout); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := datapack.Open(out, "words.gpk")
+	if err != nil || !p.Meta.Snapshot {
+		t.Fatalf("snapshot %+v, err %v", p, err)
 	}
 }

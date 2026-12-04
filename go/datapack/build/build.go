@@ -5,10 +5,8 @@
 //	csv <table> <file.csv> <out dir>       build a provided table from the project's CSV
 //	release <table> <file.gpk>             check that the manifest lists the package, print its release notes
 //
-// The sources dir is an archive: fetch replaces a file only when its bytes
-// changed, and keeps the files the recipe no longer offers, so a table merged
-// from a series of releases (a file per month) keeps the releases the source
-// has since taken down.
+// The sources dir is the archive of what a build reads: fetch replaces a file
+// only when its bytes changed and removes the files the recipe no longer offers.
 package build
 
 import (
@@ -36,6 +34,10 @@ type Recipe struct {
 	// Sources gives the files the source offers on the day, as file name in the
 	// sources dir to the URL it comes from.
 	Sources func(today time.Time) map[string]string
+	// Snapshot marks a table asked only about now (launchpad docs/platform/gears.md
+	// section 3.3): the latest period of the source, every row without a period,
+	// lookups take no date.
+	Snapshot bool
 	// Build reads the recorded files, sorted by file name.
 	Build func(sources *os.Root, recorded []datapack.Source) (datapack.Meta, []datapack.Row, error)
 }
@@ -124,6 +126,15 @@ func fetch(r Recipe, dir string) error {
 			srcs = append(srcs, rec)
 		}
 	}
+	var kept []datapack.Source
+	for _, s := range srcs {
+		if _, ok := offered[s.File]; ok {
+			kept = append(kept, s)
+		} else if err := root.Remove(s.File); err != nil {
+			return err
+		}
+	}
+	srcs = kept
 	slices.SortFunc(srcs, func(a, b datapack.Source) int { return strings.Compare(a.File, b.File) })
 	j, err := json.MarshalIndent(srcs, "", " ")
 	if err != nil {
@@ -203,6 +214,7 @@ func build(manifest []byte, table string, r Recipe, dir, out string, stdout io.W
 	meta.Version = strings.ReplaceAll(latest, "-", ".")
 	meta.License = r.License
 	meta.Attribution = r.Attribution
+	meta.Snapshot = r.Snapshot
 	meta.Sources = srcs
 	b, err := datapack.Build(meta, rows)
 	if err != nil {

@@ -52,6 +52,7 @@ type Meta struct {
 	Version     string              `json:"version"`
 	License     string              `json:"license"`
 	Attribution string              `json:"attribution,omitempty"`
+	Snapshot    bool                `json:"snapshot,omitempty"`
 	Sources     []Source            `json:"sources"`
 	Columns     []string            `json:"columns"`
 	Keys        map[string][]string `json:"keys"`

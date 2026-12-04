@@ -51,6 +51,9 @@ func Build(meta Meta, rows []Row) ([]byte, error) {
 		if r.From >= r.To {
 			return nil, fmt.Errorf("row %v: empty period", r.Values)
 		}
+		if meta.Snapshot && (r.From != OpenFrom || r.To != OpenTo) {
+			return nil, fmt.Errorf("row %v: a snapshot has no periods", r.Values)
+		}
 		for c := range r.Values {
 			if !cols[c] {
 				return nil, fmt.Errorf("row %v: column %q not in meta", r.Values, c)

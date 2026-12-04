@@ -211,6 +211,14 @@ func TestRangeIndex(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "overlap") {
 		t.Fatalf("ranges in force at the same time overlap: %v", err)
 	}
+	snapshot := meta
+	snapshot.Snapshot = true
+	if _, err := Build(snapshot, []Row{ipRow(d, OpenTo, "1.0.0.0", "1.0.0.255", "AU")}); err == nil {
+		t.Error("a snapshot with a period was accepted")
+	}
+	if _, err := Build(snapshot, []Row{ipRow(OpenFrom, OpenTo, "1.0.0.0", "1.0.0.255", "AU")}); err != nil {
+		t.Error(err)
+	}
 	for _, r := range [][2]string{{"1.0.0.9", "1.0.0.1"}, {"1.0.0.0", "::1"}, {"1.0.0.0", ""}} {
 		if _, err := Build(meta, []Row{ipRow(OpenFrom, OpenTo, r[0], r[1], "AU")}); err == nil {
 			t.Errorf("range %q was accepted", r)
