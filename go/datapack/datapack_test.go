@@ -198,6 +198,12 @@ func TestRangeIndex(t *testing.T) {
 			t.Errorf("%s: %v, want %v", key, got, want)
 		}
 	}
+	for key, want := range map[string]string{"2001:db8::1": "2001:db8::-2001:db8::ffff", "1.0.0.200": "1.0.0.0-1.0.0.255"} {
+		r := p.Find("ip", key, nil)[0]
+		if got := p.Value(r, "start") + "-" + p.Value(r, "end"); got != want {
+			t.Errorf("range of %s: %s, want %s", key, got, want)
+		}
+	}
 	_, err = Build(meta, []Row{
 		ipRow(OpenFrom, OpenTo, "1.0.0.0", "1.0.0.255", "AU"),
 		ipRow(d, OpenTo, "1.0.0.128", "1.0.1.255", "CN"),

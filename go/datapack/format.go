@@ -72,6 +72,7 @@ type Pack struct {
 	indexes map[string]index
 	blob    []byte
 	columns map[string]int
+	decode  map[int]func([]byte) string
 }
 
 type index struct {
@@ -138,7 +139,7 @@ func Parse(b []byte) (*Pack, error) {
 	if f := r.u32(); r.err == nil && f != Format {
 		return nil, fmt.Errorf("data package format %d, this Gear reads %d", f, Format)
 	}
-	p := &Pack{indexes: map[string]index{}, columns: map[string]int{}}
+	p := &Pack{indexes: map[string]index{}, columns: map[string]int{}, decode: map[int]func([]byte) string{}}
 	metaJSON := r.take(r.u32())
 	if r.err != nil {
 		return nil, r.err
@@ -182,8 +183,14 @@ func Parse(b []byte) (*Pack, error) {
 		if isRange != (ri.ix.stride == 12) {
 			return nil, errCorrupt
 		}
-		if _, ok := encodings[rg.Encoding]; isRange && !ok {
-			return nil, fmt.Errorf("data package: index %s has unknown key encoding %q", name, rg.Encoding)
+		if isRange {
+			e, ok := encodings[rg.Encoding]
+			start, okS := p.columns[rg.Start]
+			end, okE := p.columns[rg.End]
+			if !ok || !okS || !okE {
+				return nil, fmt.Errorf("data package: range index %s: unknown key encoding %q or columns", name, rg.Encoding)
+			}
+			p.decode[start], p.decode[end] = e.decode, e.decode
 		}
 		ri.ix.enc = rg.Encoding
 		p.indexes[name] = ri.ix
@@ -218,7 +225,11 @@ func (p *Pack) Value(row int, col string) string {
 	if !ok {
 		return ""
 	}
-	return string(p.str(p.u32(p.rows, row*p.stride+8+4*c)))
+	v := p.str(p.u32(p.rows, row*p.stride+8+4*c))
+	if d, ok := p.decode[c]; ok && len(v) > 0 {
+		return d(v)
+	}
+	return string(v)
 }
 
 func (p *Pack) HasIndex(name string) bool {
@@ -239,7 +250,7 @@ func (p *Pack) Find(name, key string, buf []int) []int {
 		}
 		return buf
 	}
-	k, ok := encodings[ix.enc](key)
+	k, ok := encodings[ix.enc].encode(key)
 	if !ok {
 		return buf
 	}

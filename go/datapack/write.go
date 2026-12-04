@@ -57,6 +57,21 @@ func Build(meta Meta, rows []Row) ([]byte, error) {
 			}
 		}
 	}
+	indexes := map[string][]entry{}
+	encoded := map[string]func(string) (string, bool){}
+	for name, rg := range meta.Ranges {
+		es, err := segments(name, rg, cols, rows)
+		if err != nil {
+			return nil, err
+		}
+		indexes[name] = es
+		for _, c := range []string{rg.Start, rg.End} {
+			if _, ok := encoded[c]; ok {
+				return nil, fmt.Errorf("column %q is in two range indexes", c)
+			}
+			encoded[c] = encodings[rg.Encoding].encode
+		}
+	}
 	w := &writer{}
 	blob := []byte{0, 0, 0, 0}
 	offsets := map[string]int{"": 0}
@@ -85,10 +100,13 @@ func Build(meta Meta, rows []Row) ([]byte, error) {
 		w.day(r.From)
 		w.day(r.To)
 		for _, c := range meta.Columns {
-			w.u32(intern(r.Values[c]))
+			v := r.Values[c]
+			if e, ok := encoded[c]; ok && v != "" {
+				v, _ = e(v)
+			}
+			w.u32(intern(v))
 		}
 	}
-	indexes := map[string][]entry{}
 	for name, kc := range meta.Keys {
 		if _, ok := meta.Ranges[name]; ok {
 			return nil, fmt.Errorf("index %q is both exact and range", name)
@@ -107,13 +125,6 @@ func Build(meta Meta, rows []Row) ([]byte, error) {
 					es = append(es, entry{key: v, row: i})
 				}
 			}
-		}
-		indexes[name] = es
-	}
-	for name, rg := range meta.Ranges {
-		es, err := segments(name, rg, cols, rows)
-		if err != nil {
-			return nil, err
 		}
 		indexes[name] = es
 	}
@@ -167,7 +178,8 @@ type entry struct {
 }
 
 func segments(name string, rg Range, cols map[string]bool, rows []Row) ([]entry, error) {
-	encode, ok := encodings[rg.Encoding]
+	e, ok := encodings[rg.Encoding]
+	encode := e.encode
 	if !ok {
 		return nil, fmt.Errorf("range index %q: unknown key encoding %q", name, rg.Encoding)
 	}
