@@ -4,8 +4,6 @@
 //	build <table> <sources dir> <out dir>  build <table>.gpk from the recorded sources only (a provided table takes its columns and keys from the manifest)
 //	csv <table> <file.csv> <out dir>       build a provided table from the project's CSV
 //	release <table> <file.gpk>             check that the manifest lists the package, print its release notes
-//	list <table> <file.gpk> <release url> <gear.yaml>
-//	                                       write the package's version, release, size and sha256 into its data entry
 //
 // The sources dir is an archive: fetch replaces a file only when its bytes
 // changed, and keeps the files the recipe no longer offers, so a table merged
@@ -21,12 +19,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -52,7 +48,7 @@ func Main(manifest []byte, recipes map[string]Recipe) {
 }
 
 func Run(manifest []byte, recipes map[string]Recipe, args []string, stdout io.Writer) error {
-	usage := fmt.Errorf("usage: fetch <table> <sources dir> | build <table> <sources dir> <out dir> | csv <table> <file.csv> <out dir> | release <table> <file.gpk> | list <table> <file.gpk> <release url> <gear.yaml>")
+	usage := fmt.Errorf("usage: fetch <table> <sources dir> | build <table> <sources dir> <out dir> | csv <table> <file.csv> <out dir> | release <table> <file.gpk>")
 	if len(args) < 3 {
 		return usage
 	}
@@ -62,12 +58,6 @@ func Run(manifest []byte, recipes map[string]Recipe, args []string, stdout io.Wr
 			return usage
 		}
 		return fromCSV(manifest, table, args[2], args[3], stdout)
-	}
-	if cmd == "list" {
-		if len(args) != 5 {
-			return usage
-		}
-		return list(table, args[2], args[3], args[4])
 	}
 	if cmd == "release" {
 		if len(args) != 3 {
@@ -260,9 +250,22 @@ func release(manifest []byte, table, file string, stdout io.Writer) error {
 		return fmt.Errorf("the manifest publishes no table %q", table)
 	}
 	d := m.Data[i]
-	p, listed, err := published(table, file, d.Release)
+	root, err := os.OpenRoot(filepath.Dir(file))
 	if err != nil {
 		return err
+	}
+	defer func() { _ = root.Close() }()
+	b, err := root.ReadFile(filepath.Base(file))
+	if err != nil {
+		return err
+	}
+	p, err := datapack.Parse(b)
+	if err != nil {
+		return err
+	}
+	listed := datapack.Published{
+		Name: table, Format: datapack.Format, Version: p.Meta.Version, Release: d.Release, Size: int64(len(b)), SHA256: sum(b),
+		License: p.Meta.License, Attribution: p.Meta.Attribution,
 	}
 	if d != listed {
 		return fmt.Errorf("the manifest lists %+v, the package is %+v: list the package the tests run with", d, listed)
@@ -277,75 +280,6 @@ func release(manifest []byte, table, file string, stdout io.Writer) error {
 	}
 	_, err = io.WriteString(stdout, notes.String())
 	return err
-}
-
-func readFile(path string) ([]byte, error) {
-	root, err := os.OpenRoot(filepath.Dir(path))
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = root.Close() }()
-	return root.ReadFile(filepath.Base(path))
-}
-
-func published(table, file, releaseURL string) (*datapack.Pack, datapack.Published, error) {
-	b, err := readFile(file)
-	if err != nil {
-		return nil, datapack.Published{}, err
-	}
-	p, err := datapack.Parse(b)
-	if err != nil {
-		return nil, datapack.Published{}, err
-	}
-	return p, datapack.Published{
-		Name: table, Format: datapack.Format, Version: p.Meta.Version, Release: releaseURL, Size: int64(len(b)), SHA256: sum(b),
-		License: p.Meta.License, Attribution: p.Meta.Attribution,
-	}, nil
-}
-
-func list(table, file, releaseURL, manifestFile string) error {
-	_, listed, err := published(table, file, releaseURL)
-	if err != nil {
-		return err
-	}
-	old, err := readFile(manifestFile)
-	if err != nil {
-		return err
-	}
-	lines := strings.Split(string(old), "\n")
-	start := slices.Index(lines, "  - name: "+table)
-	if start < 0 {
-		return fmt.Errorf("%s has no data entry \"  - name: %s\" in block style", manifestFile, table)
-	}
-	values := map[string]string{
-		"version": strconv.Quote(listed.Version), "release": listed.Release,
-		"size": strconv.FormatInt(listed.Size, 10), "sha256": listed.SHA256,
-	}
-	for i := start + 1; i < len(lines) && strings.HasPrefix(lines[i], "    "); i++ {
-		key, _, ok := strings.Cut(strings.TrimSpace(lines[i]), ":")
-		if v, set := values[key]; ok && set {
-			lines[i] = "    " + key + ": " + v
-			delete(values, key)
-		}
-	}
-	if len(values) > 0 {
-		return fmt.Errorf("%s: the data entry of %s lacks %v", manifestFile, table, slices.Sorted(maps.Keys(values)))
-	}
-	text := []byte(strings.Join(lines, "\n"))
-	m, err := datapack.ParseManifest(text)
-	if err != nil {
-		return err
-	}
-	i := slices.IndexFunc(m.Data, func(d datapack.Published) bool { return d.Name == table })
-	if i < 0 || m.Data[i] != listed {
-		return fmt.Errorf("%s: the data entry of %s does not match the package %+v (license and attribution come from the recipe)", manifestFile, table, listed)
-	}
-	root, err := os.OpenRoot(filepath.Dir(manifestFile))
-	if err != nil {
-		return err
-	}
-	defer func() { _ = root.Close() }()
-	return root.WriteFile(filepath.Base(manifestFile), text, 0o600)
 }
 
 func write(table, version string, b []byte, out string, stdout io.Writer) error {
