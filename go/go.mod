@@ -1,6 +1,6 @@
 module github.com/ZhijieGears/gearkit/go
 
-go 1.27.2
+go 1.27.4
 
 require github.com/ogen-go/ogen v1.27.0
 
