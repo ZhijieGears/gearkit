@@ -9,17 +9,6 @@
 // changed, and keeps the files the recipe no longer offers, so a table merged
 // from a series of releases (a file per month) keeps the releases the source
 // has since taken down.
-package builder:
-//
-//	fetch <table> <sources dir>            download the sources the recipe offers today and record them in sources.json
-//	build <table> <sources dir> <out dir>  build <table>.gpk from the recorded sources only (a provided table takes its columns and keys from the manifest)
-//
-// The sources dir is an archive: fetch replaces a file only when its bytes
-// changed, and keeps the files the recipe no longer offers, so a table merged
-// from a series of releases (a file per month) keeps the releases the source
-// has since taken down.
-//
-//	csv <table> <file.csv> <out dir>       build a provided table from the project's CSV
 package build
 
 import (
