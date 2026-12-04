@@ -1,8 +1,3 @@
-// Package gearkit is the shared runtime of Go Gears: the standalone entry point
-// (serve on a Unix socket or a TCP port), health check, manifest, per-request
-// timeout and graceful shutdown. A Gear supplies its generated HTTP handler and
-// its manifest; everything a Gear does not own lives here so that every Gear
-// repository stays small and behaves the same.
 package gearkit
 
 import (
@@ -22,22 +17,17 @@ import (
 	"time"
 )
 
-// TimeoutHeader carries the caller's remaining time budget in milliseconds.
-// The request context gets this deadline, so work and calls to other Gears
-// stop when the caller has given up.
+// TimeoutHeader carries the caller's remaining time budget in milliseconds; it becomes the request deadline.
 const TimeoutHeader = "Gear-Timeout"
 
-// Gear describes one Gear to serve.
 type Gear struct {
-	Name     string       // the Gear's name, as in its manifest
-	Version  string       // release version; set by the build
-	Manifest []byte       // the content of gear.yaml, served at /manifest
-	Handler  http.Handler // the contract's operations (generated server)
-	UI       fs.FS        // optional standalone UI; nil when the Gear has none
+	Name     string
+	Version  string
+	Manifest []byte
+	Handler  http.Handler
+	UI       fs.FS // nil when the Gear has no UI
 }
 
-// Mux returns the full HTTP handler of a Gear: /healthz, /manifest, the UI
-// under /ui/ when enabled, and the contract's operations for everything else.
 func Mux(g Gear, withUI bool, log *slog.Logger) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -94,9 +84,8 @@ func logRequests(next http.Handler, log *slog.Logger) http.Handler {
 	})
 }
 
-// Listen opens a Unix socket (when socket is set) or a TCP port. A socket
-// file left behind by a process that is gone is removed; one that still
-// answers is an error, so two copies never share a socket.
+// A socket file left behind by a process that is gone is removed; one that
+// still answers is an error, so two copies never share a socket.
 func Listen(socket string, port int) (net.Listener, error) {
 	if socket == "" {
 		return net.Listen("tcp", fmt.Sprintf(":%d", port))
@@ -115,8 +104,6 @@ func Listen(socket string, port int) (net.Listener, error) {
 	return net.Listen("unix", socket)
 }
 
-// Serve serves g on ln until ctx is done, then shuts down gracefully,
-// letting requests in flight finish for up to grace.
 func Serve(ctx context.Context, h http.Handler, ln net.Listener, grace time.Duration) error {
 	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
 	errc := make(chan error, 1)
@@ -137,12 +124,6 @@ func Serve(ctx context.Context, h http.Handler, ln net.Listener, grace time.Dura
 	return nil
 }
 
-// Main is the standalone entry point of a Gear's executable:
-//
-//	gear-<name> serve [--socket PATH | --port N] [--ui]
-//	gear-<name> version
-//
-// It returns the process exit code.
 func Main(g Gear, args []string, stdout, stderr io.Writer) int {
 	log := slog.New(slog.NewJSONHandler(stdout, nil)).With("gear", g.Name, "version", g.Version)
 	slog.SetDefault(log)
