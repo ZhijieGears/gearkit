@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/ogen-go/ogen/ogenerrors"
 	"github.com/ogen-go/ogen/validate"
 )
 
@@ -29,6 +30,10 @@ func TestProblemFor(t *testing.T) {
 	p := ProblemFor(ctx, fmt.Errorf("work: %w", context.DeadlineExceeded))
 	if p.Status != 504 || p.Code != CodeTimeout || !p.Retryable {
 		t.Fatalf("deadline: %+v", p)
+	}
+	p = ProblemFor(ctx, fmt.Errorf("op: %w", &ogenerrors.DecodeRequestError{OperationContext: ogenerrors.OperationContext{Name: "op"}, Err: errors.New("bad json")}))
+	if p.Status != 400 || p.Code != CodeInvalidRequest || p.Retryable {
+		t.Fatalf("decode: %+v", p)
 	}
 	p = ProblemFor(ctx, errors.New("secret cause"))
 	if p.Status != 500 || p.Code != CodeInternal || p.Retryable || p.Detail != "" {
