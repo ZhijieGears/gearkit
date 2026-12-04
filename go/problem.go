@@ -25,8 +25,8 @@ const (
 	CodeInternal         = "gear.internal"
 )
 
-// The generated server hands request decode errors to the Gear's NewError as
-// well as to ErrorHandler, so both classify through here.
+// ogen v1.27.0 hands request decode errors to the Gear's NewError when the
+// contract has a default response, not only to the error handler.
 func ProblemFor(ctx context.Context, err error) Problem {
 	if status := ogenerrors.ErrorCode(err); status >= 400 && status < 500 {
 		return Problem{Status: status, Code: CodeInvalidRequest, Detail: err.Error()}

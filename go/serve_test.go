@@ -133,7 +133,6 @@ func TestGracefulShutdownRemovesSocket(t *testing.T) {
 func TestListenStaleAndLiveSocket(t *testing.T) {
 	dir := t.TempDir()
 	stale := filepath.Join(dir, "stale.sock")
-	// A socket file whose listener is gone: closing without unlinking leaves it behind.
 	ln, err := net.Listen("unix", stale)
 	if err != nil {
 		t.Fatal(err)

@@ -17,7 +17,6 @@ import (
 	"time"
 )
 
-// TimeoutHeader carries the caller's remaining time budget in milliseconds; it becomes the request deadline.
 const TimeoutHeader = "Gear-Timeout"
 
 type Gear struct {
@@ -25,7 +24,7 @@ type Gear struct {
 	Version  string
 	Manifest []byte
 	Handler  http.Handler
-	UI       fs.FS // nil when the Gear has no UI
+	UI       fs.FS
 }
 
 func Mux(g Gear, withUI bool, log *slog.Logger) http.Handler {
@@ -84,8 +83,6 @@ func logRequests(next http.Handler, log *slog.Logger) http.Handler {
 	})
 }
 
-// A socket file left behind by a process that is gone is removed; one that
-// still answers is an error, so two copies never share a socket.
 func Listen(socket string, port int) (net.Listener, error) {
 	if socket == "" {
 		return net.Listen("tcp", fmt.Sprintf(":%d", port))
