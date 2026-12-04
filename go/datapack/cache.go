@@ -65,18 +65,12 @@ func Store(b []byte) error {
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, "*.part")
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
 	}
-	if _, err := tmp.Write(b); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), filepath.Join(dir, hash(b)+".gpk"))
+	defer func() { _ = root.Close() }()
+	return WriteFile(root, hash(b)+".gpk", b)
 }
 
 func hash(b []byte) string {

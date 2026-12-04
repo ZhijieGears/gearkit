@@ -81,14 +81,27 @@ func Load(dir string, manifest []byte) (*Set, error) {
 		switch {
 		case errors.Is(err, os.ErrNotExist):
 		case err != nil:
+			_ = s.Close()
 			return nil, fmt.Errorf("data package %s: %w", n, err)
 		case p.Meta.Name != n:
+			_ = p.Close()
+			_ = s.Close()
 			return nil, fmt.Errorf("data package %s.gpk holds %s", n, p.Meta.Name)
 		default:
 			s.packs[n] = p
 		}
 	}
 	return s, nil
+}
+
+func (s *Set) Close() error {
+	var errs []error
+	for _, p := range s.packs {
+		if p != nil {
+			errs = append(errs, p.Close())
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (s *Set) Get(name string) (*Pack, error) {
@@ -114,7 +127,7 @@ func Install(dir string, manifest []byte) error {
 	defer func() { _ = root.Close() }()
 	for _, d := range m.Data {
 		name := d.Name + ".gpk"
-		if _, err := root.Stat(name); err == nil {
+		if b, err := root.ReadFile(name); err == nil && hash(b) == d.SHA256 {
 			continue
 		}
 		path, err := Fetch(d.Release, d.SHA256)
@@ -130,7 +143,7 @@ func Install(dir string, manifest []byte) error {
 		if err != nil {
 			return err
 		}
-		if err := root.WriteFile(name, b, 0o600); err != nil {
+		if err := WriteFile(root, name, b); err != nil {
 			return err
 		}
 	}

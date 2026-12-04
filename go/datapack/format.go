@@ -22,7 +22,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"sort"
 	"time"
 )
@@ -74,6 +73,7 @@ type Pack struct {
 	blob    []byte
 	columns map[string]int
 	decode  map[int]func([]byte) string
+	mapped  *mapping
 }
 
 type index struct {
@@ -89,19 +89,6 @@ func Day(t time.Time) int64 {
 
 func DayTime(d int64) time.Time {
 	return time.Unix(d*86400, 0).UTC()
-}
-
-func Open(dir, name string) (*Pack, error) {
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = root.Close() }()
-	b, err := root.ReadFile(name)
-	if err != nil {
-		return nil, err
-	}
-	return Parse(b)
 }
 
 var errCorrupt = errors.New("data package is corrupt")

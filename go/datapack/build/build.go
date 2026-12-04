@@ -300,7 +300,7 @@ func write(table, version string, b []byte, out string, stdout io.Writer) error 
 		return err
 	}
 	defer func() { _ = root.Close() }()
-	if err := root.WriteFile(table+".gpk", b, 0o600); err != nil {
+	if err := datapack.WriteFile(root, table+".gpk", b); err != nil {
 		return err
 	}
 	if err := datapack.Store(b); err != nil {
