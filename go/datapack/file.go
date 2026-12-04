@@ -23,10 +23,9 @@ func (m *mapping) unmap() error {
 	return m.err
 }
 
-// Open maps the package file read-only: its pages stay in the page cache,
-// shared by every process that maps it. The Pack must not be used after Close.
-// The file must never be rewritten in place while mapped (a mapped page of a
-// truncated file raises SIGBUS, mmap(2)); WriteFile replaces it by rename.
+// A mapped page past the end of a truncated file raises SIGBUS
+// (https://man7.org/linux/man-pages/man2/mmap.2.html), so a mapped package is
+// never rewritten in place: WriteFile replaces it by rename.
 func Open(dir, name string) (*Pack, error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
@@ -59,9 +58,8 @@ func (p *Pack) Close() error {
 	return p.mapped.unmap()
 }
 
-// WriteFile writes b to name in root by a temporary file in the same
-// directory, fsync and rename (rename(2) replaces the name atomically), so
-// readers see the old file or the new one, and a mapped file is never changed.
+// rename replaces the name atomically, so readers see the old file or the new
+// one (https://man7.org/linux/man-pages/man2/rename.2.html).
 func WriteFile(root *os.Root, name string, b []byte) error {
 	var r [8]byte
 	if _, err := rand.Read(r[:]); err != nil {
