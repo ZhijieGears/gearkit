@@ -1,7 +1,7 @@
 // Package build is the command line of a Gear's data package builder:
 //
 //	fetch <table> <sources dir>            download the official sources and record them in sources.json
-//	build <table> <sources dir> <out dir>  build <table>.gpk from the recorded sources only
+//	build <table> <sources dir> <out dir>  build <table>.gpk from the recorded sources only (a provided table takes its columns and keys from the manifest)
 //	csv <table> <file.csv> <out dir>       build a provided table from the project's CSV
 package build
 
@@ -56,7 +56,7 @@ func Run(manifest []byte, recipes map[string]Recipe, args []string, stdout io.Wr
 	case cmd == "fetch" && len(args) == 3:
 		return fetch(r, args[2])
 	case cmd == "build" && len(args) == 4:
-		return build(table, r, args[2], args[3], stdout)
+		return build(manifest, table, r, args[2], args[3], stdout)
 	}
 	return usage
 }
@@ -116,7 +116,11 @@ func fetch(r Recipe, dir string) error {
 	return root.WriteFile("sources.json", append(j, '\n'), 0o600)
 }
 
-func build(table string, r Recipe, dir, out string, stdout io.Writer) error {
+func build(manifest []byte, table string, r Recipe, dir, out string, stdout io.Writer) error {
+	m, err := datapack.ParseManifest(manifest)
+	if err != nil {
+		return err
+	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
@@ -156,6 +160,15 @@ func build(table string, r Recipe, dir, out string, stdout io.Writer) error {
 	meta, rows, err := r.Build(root)
 	if err != nil {
 		return err
+	}
+	for _, t := range m.Provided {
+		if t.Name != table {
+			continue
+		}
+		if meta.Columns != nil || meta.Keys != nil {
+			return fmt.Errorf("%s is a provided table: its columns and keys come from the manifest, not the recipe", table)
+		}
+		meta.Columns, meta.Keys = t.Columns, t.Keys
 	}
 	meta.Name = table
 	meta.Version = strings.ReplaceAll(latest, "-", ".")

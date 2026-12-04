@@ -18,7 +18,7 @@
 - **清单**：`data:` 列出 Gear 发布的包（`name`、`format`、测过的 `version`、`release` 地址、`size`、`sha256`）；`provided:` 列出要由项目提供的表（`name`、`format`、CSV 的 `columns`、`keys`：每个索引用哪几列）。
 - **运行**：读数据包的 Gear 给 `gearkit.Gear` 的 `Open` 而不是 `Handler`；`serve --data DIR` 用目录调它，目录里放 `<名字>.gpk`。`datapack.Load` 按清单打开目录里有的包，`Set.Get` 对没装上的返回 `datapack.ErrMissing`，回成 `gear.data_missing`。单独部署时 `--fetch` 先把目录里缺的已发布的包按清单下载进来；由看管拉起时不加，目录由 `setup` 照项目的锁装好。
 - **缓存与测试**：`datapack.Fetch` 按 sha256 先找 `<用户缓存目录>/gears/data/<sha256>.gpk`，没有再从 `release` 下载并核对；`datapack.Install` 把清单里测过的版本装进一个目录，测试与基准都用它。
-- **构建**（`datapack/build`，各 Gear 的 `data/build` 调 `build.Main`）：`fetch <表> <来源目录>` 下载每个来源并在 `sources.json` 记网址、取回日期与 sha256；`build <表> <来源目录> <输出目录>` 只读来源目录、核对哈希，同样的来源得到同样的字节，版本是最晚的取回日期；`csv <表> <文件.csv> <输出目录>` 按清单的 `provided` 从项目的 CSV 构建，CSV 的表头是那些列加 `valid_from`、`valid_to`（`YYYY-MM-DD`，空的不封口）。构建的结果同时放进缓存。
+- **构建**（`datapack/build`，各 Gear 的 `data/build` 调 `build.Main`）：`fetch <表> <来源目录>` 下载每个来源并在 `sources.json` 记网址、取回日期与 sha256；`build <表> <来源目录> <输出目录>` 只读来源目录、核对哈希，同样的来源得到同样的字节，版本是最晚的取回日期；项目提供的表也可以有取回官方来源的构建程序（项目自己取、自己构建），它的列与索引只来自清单的 `provided`；`csv <表> <文件.csv> <输出目录>` 按清单的 `provided` 从项目的 CSV 构建，CSV 的表头是那些列加 `valid_from`、`valid_to`（`YYYY-MM-DD`，空的不封口）。构建的结果同时放进缓存。
 - **只到年或月的日期**：来源只给出年或年月时，表的构建程序取那一年或那个月的第一天，并在构建程序里写明是哪些日期。理由：格式只存日，查询的结果是确定的；在那一年（月）里的日期按变更以后的状态回答，与来源能确定的最早的一天一致；另存精度会让每个调用方都要处理“说不准”的结果，而来源本身给不出更多。
 
 ## 错误

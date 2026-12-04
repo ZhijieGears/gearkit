@@ -61,6 +61,10 @@ func TestFetchThenBuildFromTheRecord(t *testing.T) {
 		len(p.Find("word", "a", nil)) != 1 || !strings.HasPrefix(stdout.String(), "words ") {
 		t.Fatalf("package %+v, err %v, out %q", p, err, stdout.String())
 	}
+	provided := []byte("provided:\n  - {name: words, format: 1, columns: [word], keys: {word: [word]}}\n")
+	if err := Run(provided, r, []string{"build", "words", src, out}, &stdout); err == nil || !strings.Contains(err.Error(), "come from the manifest") {
+		t.Fatalf("a recipe giving its own columns for a provided table: %v", err)
+	}
 	if err := os.WriteFile(filepath.Join(src, "words.txt"), []byte("c"), 0o600); err != nil {
 		t.Fatal(err)
 	}
