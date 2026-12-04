@@ -3,10 +3,12 @@ package datapack
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -143,5 +145,69 @@ func TestInstallLoadAndMissing(t *testing.T) {
 	bad := strings.NewReplacer("RELEASE", srv.URL, "SIZE", "0", "SHA", strings.Repeat("0", 64)).Replace(manifest)
 	if err := Install(t.TempDir(), []byte(bad)); err == nil || !strings.Contains(err.Error(), "sha256") {
 		t.Fatalf("wrong sha256: %v", err)
+	}
+}
+
+func ipRow(from, to int64, start, end, country string) Row {
+	return Row{From: from, To: to, Values: map[string]string{"start": start, "end": end, "country": country}}
+}
+
+func TestRangeIndex(t *testing.T) {
+	d := day("2026-11-01")
+	meta := Meta{Name: "ip", Version: "1", Columns: []string{"start", "end", "country"}, Ranges: map[string]Range{"ip": {Encoding: "ip", Start: "start", End: "end"}}}
+	b, err := Build(meta, []Row{
+		ipRow(OpenFrom, d, "1.0.0.0", "1.0.0.255", "AU"),
+		ipRow(d, OpenTo, "1.0.0.0", "1.0.0.127", "AU"),
+		ipRow(d, OpenTo, "1.0.0.128", "1.0.0.255", "CN"),
+		ipRow(OpenFrom, OpenTo, "2001:db8::", "2001:db8::ffff", "DE"),
+		ipRow(OpenFrom, OpenTo, "::", "1fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "ZZ"),
+		ipRow(OpenFrom, OpenTo, "224.0.0.0", "255.255.255.255", "ZZ"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := Parse(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	countries := func(key string) []string {
+		var out []string
+		for _, r := range p.Find("ip", key, nil) {
+			from, _ := p.Period(r)
+			out = append(out, fmt.Sprintf("%s@%t", p.Value(r, "country"), from == d))
+		}
+		return out
+	}
+	for key, want := range map[string][]string{
+		"1.0.0.200":        {"AU@false", "CN@true"},
+		"::ffff:1.0.0.200": {"AU@false", "CN@true"},
+		"1.0.0.5":          {"AU@false", "AU@true"},
+		"1.0.0.0":          {"AU@false", "AU@true"},
+		"1.0.0.255":        {"AU@false", "CN@true"},
+		"1.0.1.0":          nil,
+		"0.0.0.1":          nil,
+		"2001:db8::1":      {"DE@false"},
+		"2001:db8::1:0":    nil,
+		"::1":              {"ZZ@false"},
+		"255.255.255.255":  {"ZZ@false"},
+		"ffff::1":          nil,
+		"fe80::1%eth0":     nil,
+		"not an address":   nil,
+	} {
+		if got := countries(key); !slices.Equal(got, want) {
+			t.Errorf("%s: %v, want %v", key, got, want)
+		}
+	}
+	_, err = Build(meta, []Row{
+		ipRow(OpenFrom, OpenTo, "1.0.0.0", "1.0.0.255", "AU"),
+		ipRow(d, OpenTo, "1.0.0.128", "1.0.1.255", "CN"),
+	})
+	if err == nil || !strings.Contains(err.Error(), "overlap") {
+		t.Fatalf("ranges in force at the same time overlap: %v", err)
+	}
+	for _, r := range [][2]string{{"1.0.0.9", "1.0.0.1"}, {"1.0.0.0", "::1"}, {"1.0.0.0", ""}} {
+		if _, err := Build(meta, []Row{ipRow(OpenFrom, OpenTo, r[0], r[1], "AU")}); err == nil {
+			t.Errorf("range %q was accepted", r)
+		}
 	}
 }

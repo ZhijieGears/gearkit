@@ -10,12 +10,14 @@ import (
 )
 
 type Published struct {
-	Name    string `yaml:"name"`
-	Format  int    `yaml:"format"`
-	Version string `yaml:"version"`
-	Release string `yaml:"release"`
-	Size    int64  `yaml:"size"`
-	SHA256  string `yaml:"sha256"`
+	Name        string `yaml:"name"`
+	Format      int    `yaml:"format"`
+	Version     string `yaml:"version"`
+	Release     string `yaml:"release"`
+	Size        int64  `yaml:"size"`
+	SHA256      string `yaml:"sha256"`
+	License     string `yaml:"license"`
+	Attribution string `yaml:"attribution"`
 }
 
 type Provided struct {

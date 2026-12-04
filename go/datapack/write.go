@@ -88,32 +88,43 @@ func Build(meta Meta, rows []Row) ([]byte, error) {
 			w.u32(intern(r.Values[c]))
 		}
 	}
-	names := make([]string, 0, len(meta.Keys))
+	indexes := map[string][]entry{}
 	for name, kc := range meta.Keys {
+		if _, ok := meta.Ranges[name]; ok {
+			return nil, fmt.Errorf("index %q is both exact and range", name)
+		}
 		for _, c := range kc {
 			if !cols[c] {
 				return nil, fmt.Errorf("index %q: column %q not in meta", name, c)
 			}
 		}
+		var es []entry
+		for i, r := range rows {
+			seen := map[string]bool{}
+			for _, c := range kc {
+				if v := r.Values[c]; v != "" && !seen[v] {
+					seen[v] = true
+					es = append(es, entry{key: v, row: i})
+				}
+			}
+		}
+		indexes[name] = es
+	}
+	for name, rg := range meta.Ranges {
+		es, err := segments(name, rg, cols, rows)
+		if err != nil {
+			return nil, err
+		}
+		indexes[name] = es
+	}
+	names := make([]string, 0, len(indexes))
+	for name := range indexes {
 		names = append(names, name)
 	}
 	sort.Strings(names)
 	w.u32(len(names))
 	for _, name := range names {
-		type entry struct {
-			key string
-			row int
-		}
-		var es []entry
-		for i, r := range rows {
-			seen := map[string]bool{}
-			for _, c := range meta.Keys[name] {
-				if v := r.Values[c]; v != "" && !seen[v] {
-					seen[v] = true
-					es = append(es, entry{v, i})
-				}
-			}
-		}
+		es := indexes[name]
 		sort.SliceStable(es, func(i, j int) bool {
 			if es[i].key != es[j].key {
 				return es[i].key < es[j].key
@@ -123,13 +134,22 @@ func Build(meta Meta, rows []Row) ([]byte, error) {
 		for i := 1; i < len(es); i++ {
 			a, c := rows[es[i-1].row], rows[es[i].row]
 			if es[i].key == es[i-1].key && a.To > c.From {
-				return nil, fmt.Errorf("index %q: periods of %q overlap", name, es[i].key)
+				return nil, fmt.Errorf("index %q: periods of %q overlap: %v and %v", name, es[i].key, a.Values, c.Values)
 			}
 		}
+		_, isRange := meta.Ranges[name]
 		w.u32(intern(name))
+		if isRange {
+			w.u32(kindRange)
+		} else {
+			w.u32(kindExact)
+		}
 		w.u32(len(es))
 		for _, e := range es {
 			w.u32(intern(e.key))
+			if isRange {
+				w.u32(intern(e.end))
+			}
 			w.u32(e.row)
 		}
 	}
@@ -139,4 +159,64 @@ func Build(meta Meta, rows []Row) ([]byte, error) {
 		return nil, w.err
 	}
 	return w.b.Bytes(), nil
+}
+
+type entry struct {
+	key, end string
+	row      int
+}
+
+func segments(name string, rg Range, cols map[string]bool, rows []Row) ([]entry, error) {
+	encode, ok := encodings[rg.Encoding]
+	if !ok {
+		return nil, fmt.Errorf("range index %q: unknown key encoding %q", name, rg.Encoding)
+	}
+	if !cols[rg.Start] || !cols[rg.End] {
+		return nil, fmt.Errorf("range index %q: columns %q and %q must be in meta", name, rg.Start, rg.End)
+	}
+	type span struct {
+		start, end string
+		row        int
+	}
+	var spans []span
+	cut := map[string]bool{}
+	for i, r := range rows {
+		if r.Values[rg.Start] == "" && r.Values[rg.End] == "" {
+			continue
+		}
+		a, okA := encode(r.Values[rg.Start])
+		b, okB := encode(r.Values[rg.End])
+		if !okA || !okB || a > b || len(a) != len(b) {
+			return nil, fmt.Errorf("range index %q: row %v has no valid range", name, r.Values)
+		}
+		spans = append(spans, span{a, b, i})
+		cut[a] = true
+		if n, ok := after(b); ok {
+			cut[n] = true
+		}
+	}
+	bounds := make([]string, 0, len(cut))
+	for k := range cut {
+		bounds = append(bounds, k)
+	}
+	sort.Strings(bounds)
+	var out []entry
+	for _, sp := range spans {
+		for i := sort.SearchStrings(bounds, sp.start); i < len(bounds) && bounds[i] <= sp.end; i++ {
+			out = append(out, entry{bounds[i], sp.end, sp.row})
+		}
+	}
+	return out, nil
+}
+
+func after(k string) (string, bool) {
+	b := []byte(k)
+	for i := len(b) - 1; i >= 0; i-- {
+		if b[i] < 0xff {
+			b[i]++
+			return string(b), true
+		}
+		b[i] = 0
+	}
+	return "", false
 }

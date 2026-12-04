@@ -5,7 +5,11 @@
 //
 //	"GEARPACK" | u32 format | u32 metaLen | meta JSON | pad to 4
 //	u32 rows | u32 cols | rows × (u32 from, u32 to, cols × u32 string)
-//	u32 indexes | per index: u32 name, u32 n, n × (u32 key string, u32 row), sorted by key then from
+//	u32 indexes | per index: u32 name, u32 kind, u32 n, then n entries sorted by key then from:
+//	  exact (kind 0): u32 key string, u32 row
+//	  range (kind 1): u32 key string, u32 end string, u32 row; the key is the start of an elementary
+//	  segment (the boundaries of all ranges cut the key space), so the rows of one segment are the
+//	  rows whose range covers it
 //	u32 blobLen | blob of strings, each a u32 length and the bytes; offset 0 is the empty string
 //
 // Dates are days since 1970-01-01, stored plus 2^31; a period is [from, to),
@@ -24,6 +28,11 @@ import (
 )
 
 const (
+	kindExact = 0
+	kindRange = 1
+)
+
+const (
 	Format   = 1
 	magic    = "GEARPACK"
 	bias     = 1 << 31
@@ -32,18 +41,27 @@ const (
 )
 
 type Source struct {
+	File      string `json:"file"`
 	URL       string `json:"url"`
 	Retrieved string `json:"retrieved"`
 	SHA256    string `json:"sha256"`
 }
 
 type Meta struct {
-	Name    string              `json:"name"`
-	Version string              `json:"version"`
-	License string              `json:"license"`
-	Sources []Source            `json:"sources"`
-	Columns []string            `json:"columns"`
-	Keys    map[string][]string `json:"keys"`
+	Name        string              `json:"name"`
+	Version     string              `json:"version"`
+	License     string              `json:"license"`
+	Attribution string              `json:"attribution,omitempty"`
+	Sources     []Source            `json:"sources"`
+	Columns     []string            `json:"columns"`
+	Keys        map[string][]string `json:"keys"`
+	Ranges      map[string]Range    `json:"ranges,omitempty"`
+}
+
+type Range struct {
+	Encoding string `json:"encoding"`
+	Start    string `json:"start"`
+	End      string `json:"end"`
 }
 
 type Pack struct {
@@ -59,6 +77,8 @@ type Pack struct {
 type index struct {
 	entries []byte
 	n       int
+	stride  int
+	enc     string
 }
 
 func Day(t time.Time) int64 {
@@ -145,15 +165,28 @@ func Parse(b []byte) (*Pack, error) {
 	var raws []rawIndex
 	for i := 0; i < nidx && r.err == nil; i++ {
 		name := r.u32()
+		stride := 8
+		if r.u32() == kindRange {
+			stride = 12
+		}
 		n := r.u32()
-		raws = append(raws, rawIndex{name, index{entries: r.take(n * 8), n: n}})
+		raws = append(raws, rawIndex{name, index{entries: r.take(n * stride), n: n, stride: stride}})
 	}
 	p.blob = r.take(r.u32())
 	if r.err != nil {
 		return nil, r.err
 	}
 	for _, ri := range raws {
-		p.indexes[string(p.str(ri.name))] = ri.ix
+		name := string(p.str(ri.name))
+		rg, isRange := p.Meta.Ranges[name]
+		if isRange != (ri.ix.stride == 12) {
+			return nil, errCorrupt
+		}
+		if _, ok := encodings[rg.Encoding]; isRange && !ok {
+			return nil, fmt.Errorf("data package: index %s has unknown key encoding %q", name, rg.Encoding)
+		}
+		ri.ix.enc = rg.Encoding
+		p.indexes[name] = ri.ix
 	}
 	return p, nil
 }
@@ -198,10 +231,31 @@ func (p *Pack) Find(name, key string, buf []int) []int {
 	if !ok {
 		return buf
 	}
-	keyAt := func(i int) []byte { return p.str(p.u32(ix.entries, i*8)) }
-	lo := sort.Search(ix.n, func(i int) bool { return string(keyAt(i)) >= key })
-	for i := lo; i < ix.n && string(keyAt(i)) == key; i++ {
-		buf = append(buf, p.u32(ix.entries, i*8+4))
+	keyAt := func(i int) []byte { return p.str(p.u32(ix.entries, i*ix.stride)) }
+	if ix.enc == "" {
+		lo := sort.Search(ix.n, func(i int) bool { return string(keyAt(i)) >= key })
+		for i := lo; i < ix.n && string(keyAt(i)) == key; i++ {
+			buf = append(buf, p.u32(ix.entries, i*ix.stride+4))
+		}
+		return buf
+	}
+	k, ok := encodings[ix.enc](key)
+	if !ok {
+		return buf
+	}
+	hi := sort.Search(ix.n, func(i int) bool { return string(keyAt(i)) > k })
+	if hi == 0 {
+		return buf
+	}
+	seg := keyAt(hi - 1)
+	lo := hi - 1
+	for lo > 0 && bytes.Equal(keyAt(lo-1), seg) {
+		lo--
+	}
+	for i := lo; i < hi; i++ {
+		if string(p.str(p.u32(ix.entries, i*ix.stride+4))) >= k {
+			buf = append(buf, p.u32(ix.entries, i*ix.stride+8))
+		}
 	}
 	return buf
 }

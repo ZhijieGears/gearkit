@@ -1,7 +1,24 @@
 // Package build is the command line of a Gear's data package builder:
 //
-//	fetch <table> <sources dir>            download the official sources and record them in sources.json
+//	fetch <table> <sources dir>            download the sources the recipe offers today and record them in sources.json
 //	build <table> <sources dir> <out dir>  build <table>.gpk from the recorded sources only (a provided table takes its columns and keys from the manifest)
+//	csv <table> <file.csv> <out dir>       build a provided table from the project's CSV
+//	release <table> <file.gpk>             check that the manifest lists the package, print its release notes
+//
+// The sources dir is an archive: fetch replaces a file only when its bytes
+// changed, and keeps the files the recipe no longer offers, so a table merged
+// from a series of releases (a file per month) keeps the releases the source
+// has since taken down.
+package builder:
+//
+//	fetch <table> <sources dir>            download the sources the recipe offers today and record them in sources.json
+//	build <table> <sources dir> <out dir>  build <table>.gpk from the recorded sources only (a provided table takes its columns and keys from the manifest)
+//
+// The sources dir is an archive: fetch replaces a file only when its bytes
+// changed, and keeps the files the recipe no longer offers, so a table merged
+// from a series of releases (a file per month) keeps the releases the source
+// has since taken down.
+//
 //	csv <table> <file.csv> <out dir>       build a provided table from the project's CSV
 package build
 
@@ -10,12 +27,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -24,9 +42,13 @@ import (
 
 type Recipe struct {
 	License string
-	// Sources maps the file name in the sources dir to the URL it comes from.
-	Sources map[string]string
-	Build   func(sources *os.Root) (datapack.Meta, []datapack.Row, error)
+	// Attribution is the notice the license requires wherever the data is used.
+	Attribution string
+	// Sources gives the files the source offers on the day, as file name in the
+	// sources dir to the URL it comes from.
+	Sources func(today time.Time) map[string]string
+	// Build reads the recorded files, sorted by file name.
+	Build func(sources *os.Root, recorded []datapack.Source) (datapack.Meta, []datapack.Row, error)
 }
 
 func Main(manifest []byte, recipes map[string]Recipe) {
@@ -37,7 +59,7 @@ func Main(manifest []byte, recipes map[string]Recipe) {
 }
 
 func Run(manifest []byte, recipes map[string]Recipe, args []string, stdout io.Writer) error {
-	usage := fmt.Errorf("usage: fetch <table> <sources dir> | build <table> <sources dir> <out dir> | csv <table> <file.csv> <out dir>")
+	usage := fmt.Errorf("usage: fetch <table> <sources dir> | build <table> <sources dir> <out dir> | csv <table> <file.csv> <out dir> | release <table> <file.gpk>")
 	if len(args) < 3 {
 		return usage
 	}
@@ -47,6 +69,12 @@ func Run(manifest []byte, recipes map[string]Recipe, args []string, stdout io.Wr
 			return usage
 		}
 		return fromCSV(manifest, table, args[2], args[3], stdout)
+	}
+	if cmd == "release" {
+		if len(args) != 3 {
+			return usage
+		}
+		return release(manifest, table, args[2], stdout)
 	}
 	r, ok := recipes[table]
 	if !ok {
@@ -79,42 +107,69 @@ func fetch(r Recipe, dir string) error {
 		return err
 	}
 	defer func() { _ = root.Close() }()
-	today := time.Now().UTC().Format(time.DateOnly)
-	files := make([]string, 0, len(r.Sources))
-	for f := range r.Sources {
-		files = append(files, f)
+	srcs, err := recorded(root)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
-	sort.Strings(files)
-	var srcs []datapack.Source
-	for _, file := range files {
-		url := r.Sources[file]
-		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
-		if err != nil {
+	now := time.Now().UTC()
+	got := map[string][]byte{}
+	offered := r.Sources(now)
+	for file, url := range offered {
+		if got[file], err = download(url); err != nil {
 			return err
 		}
-		req.Header.Set("User-Agent", datapack.UserAgent)
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			return err
-		}
-		b, err := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if err != nil {
-			return err
-		}
-		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("%s: %s", url, resp.Status)
+	}
+	for file, b := range got {
+		url := offered[file]
+		i := slices.IndexFunc(srcs, func(s datapack.Source) bool { return s.File == file })
+		if i >= 0 && srcs[i].URL == url && srcs[i].SHA256 == sum(b) {
+			continue
 		}
 		if err := root.WriteFile(file, b, 0o600); err != nil {
 			return err
 		}
-		srcs = append(srcs, datapack.Source{URL: url, Retrieved: today, SHA256: sum(b)})
+		rec := datapack.Source{File: file, URL: url, Retrieved: now.Format(time.DateOnly), SHA256: sum(b)}
+		if i >= 0 {
+			srcs[i] = rec
+		} else {
+			srcs = append(srcs, rec)
+		}
 	}
+	slices.SortFunc(srcs, func(a, b datapack.Source) int { return strings.Compare(a.File, b.File) })
 	j, err := json.MarshalIndent(srcs, "", " ")
 	if err != nil {
 		return err
 	}
 	return root.WriteFile("sources.json", append(j, '\n'), 0o600)
+}
+
+func download(url string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", datapack.UserAgent)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s: %s", url, resp.Status)
+	}
+	return io.ReadAll(resp.Body)
+}
+
+func recorded(root *os.Root) ([]datapack.Source, error) {
+	j, err := root.ReadFile("sources.json")
+	if err != nil {
+		return nil, err
+	}
+	var srcs []datapack.Source
+	if err := json.Unmarshal(j, &srcs); err != nil {
+		return nil, fmt.Errorf("sources.json: %w", err)
+	}
+	return srcs, nil
 }
 
 func build(manifest []byte, table string, r Recipe, dir, out string, stdout io.Writer) error {
@@ -127,38 +182,22 @@ func build(manifest []byte, table string, r Recipe, dir, out string, stdout io.W
 		return err
 	}
 	defer func() { _ = root.Close() }()
-	j, err := root.ReadFile("sources.json")
+	srcs, err := recorded(root)
 	if err != nil {
 		return err
 	}
-	var srcs []datapack.Source
-	if err := json.Unmarshal(j, &srcs); err != nil {
-		return fmt.Errorf("sources.json: %w", err)
-	}
-	if len(srcs) != len(r.Sources) {
-		return fmt.Errorf("sources.json records %d sources, the recipe has %d", len(srcs), len(r.Sources))
-	}
 	latest := ""
 	for _, s := range srcs {
-		file := ""
-		for f, u := range r.Sources {
-			if u == s.URL {
-				file = f
-			}
-		}
-		if file == "" {
-			return fmt.Errorf("sources.json: %s is not a source of the recipe", s.URL)
-		}
-		b, err := root.ReadFile(file)
+		b, err := root.ReadFile(s.File)
 		if err != nil {
 			return err
 		}
 		if sum(b) != s.SHA256 {
-			return fmt.Errorf("%s does not match the sha256 in sources.json", file)
+			return fmt.Errorf("%s does not match the sha256 in sources.json", s.File)
 		}
 		latest = max(latest, s.Retrieved)
 	}
-	meta, rows, err := r.Build(root)
+	meta, rows, err := r.Build(root, srcs)
 	if err != nil {
 		return err
 	}
@@ -174,6 +213,7 @@ func build(manifest []byte, table string, r Recipe, dir, out string, stdout io.W
 	meta.Name = table
 	meta.Version = strings.ReplaceAll(latest, "-", ".")
 	meta.License = r.License
+	meta.Attribution = r.Attribution
 	meta.Sources = srcs
 	b, err := datapack.Build(meta, rows)
 	if err != nil {
@@ -209,6 +249,48 @@ func fromCSV(manifest []byte, table, file, out string, stdout io.Writer) error {
 		return write(table, version, b, out, stdout)
 	}
 	return fmt.Errorf("the manifest provides no table %q", table)
+}
+
+func release(manifest []byte, table, file string, stdout io.Writer) error {
+	m, err := datapack.ParseManifest(manifest)
+	if err != nil {
+		return err
+	}
+	i := slices.IndexFunc(m.Data, func(d datapack.Published) bool { return d.Name == table })
+	if i < 0 {
+		return fmt.Errorf("the manifest publishes no table %q", table)
+	}
+	d := m.Data[i]
+	root, err := os.OpenRoot(filepath.Dir(file))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	b, err := root.ReadFile(filepath.Base(file))
+	if err != nil {
+		return err
+	}
+	p, err := datapack.Parse(b)
+	if err != nil {
+		return err
+	}
+	listed := datapack.Published{
+		Name: table, Format: datapack.Format, Version: p.Meta.Version, Release: d.Release, Size: int64(len(b)), SHA256: sum(b),
+		License: p.Meta.License, Attribution: p.Meta.Attribution,
+	}
+	if d != listed {
+		return fmt.Errorf("the manifest lists %+v, the package is %+v: list the package the tests run with", d, listed)
+	}
+	var notes strings.Builder
+	if p.Meta.Attribution != "" {
+		fmt.Fprintf(&notes, "%s\n\n", p.Meta.Attribution)
+	}
+	fmt.Fprintf(&notes, "License: %s\n\nBuilt from the archived sources:\n\n", p.Meta.License)
+	for _, s := range p.Meta.Sources {
+		fmt.Fprintf(&notes, "- %s from %s, retrieved %s, sha256 %s\n", s.File, s.URL, s.Retrieved, s.SHA256)
+	}
+	_, err = io.WriteString(stdout, notes.String())
+	return err
 }
 
 func write(table, version string, b []byte, out string, stdout io.Writer) error {
