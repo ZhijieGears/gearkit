@@ -92,6 +92,7 @@ func fetch(r Recipe, dir string) error {
 		if err != nil {
 			return err
 		}
+		req.Header.Set("User-Agent", datapack.UserAgent)
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			return err

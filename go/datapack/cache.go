@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 )
 
+const UserAgent = "ZhijieGears-datapack"
+
 func CacheDir() (string, error) {
 	d, err := os.UserCacheDir()
 	if err != nil {
@@ -36,6 +38,7 @@ func Fetch(url, sha string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	req.Header.Set("User-Agent", UserAgent)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return "", err
