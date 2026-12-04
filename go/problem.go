@@ -8,6 +8,8 @@ import (
 	"net/http"
 
 	"github.com/ogen-go/ogen/ogenerrors"
+
+	"github.com/ZhijieGears/gearkit/go/datapack"
 )
 
 type Problem struct {
@@ -23,6 +25,7 @@ const (
 	CodeMethodNotAllowed = "gear.method_not_allowed"
 	CodeTimeout          = "gear.timeout"
 	CodeInternal         = "gear.internal"
+	CodeDataMissing      = "gear.data_missing"
 )
 
 // ogen v1.27.0 hands request decode errors to the Gear's NewError when the
@@ -32,6 +35,8 @@ func ProblemFor(ctx context.Context, err error) Problem {
 		return Problem{Status: status, Code: CodeInvalidRequest, Detail: err.Error()}
 	}
 	switch {
+	case errors.Is(err, datapack.ErrMissing):
+		return Problem{Status: http.StatusServiceUnavailable, Code: CodeDataMissing, Detail: err.Error()}
 	case errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
 		return Problem{Status: http.StatusGatewayTimeout, Code: CodeTimeout, Retryable: true, Detail: "the time budget ran out"}
 	default:

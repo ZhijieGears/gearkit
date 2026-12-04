@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"syscall"
 	"time"
+
+	"github.com/ZhijieGears/gearkit/go/datapack"
 )
 
 const TimeoutHeader = "Gear-Timeout"
@@ -24,6 +26,7 @@ type Gear struct {
 	Version  string
 	Manifest []byte
 	Handler  http.Handler
+	Open     func(dataDir string) (http.Handler, error)
 	UI       fs.FS
 }
 
@@ -53,8 +56,10 @@ func withTimeout(next http.Handler) http.Handler {
 		}
 		ms, err := strconv.ParseInt(v, 10, 64)
 		if err != nil || ms <= 0 {
-			WriteProblem(w, Problem{Status: http.StatusBadRequest, Code: CodeInvalidRequest,
-				Detail: TimeoutHeader + " must be a positive number of milliseconds"})
+			WriteProblem(w, Problem{
+				Status: http.StatusBadRequest, Code: CodeInvalidRequest,
+				Detail: TimeoutHeader + " must be a positive number of milliseconds",
+			})
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), time.Duration(ms)*time.Millisecond)
@@ -125,16 +130,16 @@ func Main(g Gear, args []string, stdout, stderr io.Writer) int {
 	log := slog.New(slog.NewJSONHandler(stdout, nil)).With("gear", g.Name, "version", g.Version)
 	slog.SetDefault(log)
 	if len(args) == 0 {
-		fmt.Fprintf(stderr, "usage: gear-%s serve [--socket PATH | --port N] [--ui] | version\n", g.Name)
+		_, _ = fmt.Fprintf(stderr, "usage: gear-%s serve [--socket PATH | --port N] [--ui] [--data DIR [--fetch]] | version\n", g.Name)
 		return 2
 	}
 	switch args[0] {
 	case "version":
-		fmt.Fprintln(stdout, g.Version)
+		_, _ = fmt.Fprintln(stdout, g.Version)
 		return 0
 	case "serve":
 	default:
-		fmt.Fprintf(stderr, "unknown command %q\n", args[0])
+		_, _ = fmt.Fprintf(stderr, "unknown command %q\n", args[0])
 		return 2
 	}
 	fl := flag.NewFlagSet("serve", flag.ContinueOnError)
@@ -142,16 +147,44 @@ func Main(g Gear, args []string, stdout, stderr io.Writer) int {
 	socket := fl.String("socket", "", "listen on this Unix socket")
 	port := fl.Int("port", 0, "listen on this TCP port")
 	ui := fl.Bool("ui", false, "serve the standalone UI under /ui/")
+	data := fl.String("data", "", "directory of the data packages, <name>.gpk")
+	fetch := fl.Bool("fetch", false, "download the tested version of every published data package the directory lacks")
 	if err := fl.Parse(args[1:]); err != nil {
 		return 2
 	}
+	if (g.Open == nil) != (*data == "") {
+		if g.Open == nil {
+			_, _ = fmt.Fprintf(stderr, "gear %s reads no data packages\n", g.Name)
+		} else {
+			_, _ = fmt.Fprintf(stderr, "gear %s needs --data DIR\n", g.Name)
+		}
+		return 2
+	}
+	if *fetch && *data == "" {
+		_, _ = fmt.Fprintln(stderr, "--fetch needs --data DIR")
+		return 2
+	}
 	if (*socket == "") == (*port == 0) {
-		fmt.Fprintln(stderr, "give exactly one of --socket or --port")
+		_, _ = fmt.Fprintln(stderr, "give exactly one of --socket or --port")
 		return 2
 	}
 	if *ui && g.UI == nil {
-		fmt.Fprintf(stderr, "gear %s has no UI\n", g.Name)
+		_, _ = fmt.Fprintf(stderr, "gear %s has no UI\n", g.Name)
 		return 2
+	}
+	if g.Open != nil {
+		if *fetch {
+			if err := datapack.Install(*data, g.Manifest); err != nil {
+				log.Error("fetch data packages", "err", err)
+				return 1
+			}
+		}
+		h, err := g.Open(*data)
+		if err != nil {
+			log.Error("open data packages", "err", err)
+			return 1
+		}
+		g.Handler = h
 	}
 	ln, err := Listen(*socket, *port)
 	if err != nil {

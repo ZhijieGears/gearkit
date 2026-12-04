@@ -3,6 +3,7 @@ package gearkit
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -67,14 +68,19 @@ func get(t *testing.T, c *http.Client, path string, header map[string]string) (i
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	b, _ := io.ReadAll(resp.Body)
 	return resp.StatusCode, string(b)
 }
 
 func TestServeRoutes(t *testing.T) {
 	c, _, cancel, done := startUnix(t, testGear(), false)
-	defer func() { cancel(); <-done }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
 
 	if code, body := get(t, c, "/healthz", nil); code != 200 || body != `{"status":"ok"}` {
 		t.Fatalf("healthz: %d %q", code, body)
@@ -92,7 +98,12 @@ func TestServeRoutes(t *testing.T) {
 
 func TestTimeoutHeader(t *testing.T) {
 	c, _, cancel, done := startUnix(t, testGear(), false)
-	defer func() { cancel(); <-done }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
 
 	start := time.Now()
 	if code, _ := get(t, c, "/slow", map[string]string{TimeoutHeader: "50"}); code != http.StatusGatewayTimeout {
@@ -113,7 +124,12 @@ func TestUIServedWhenEnabled(t *testing.T) {
 	g := testGear()
 	g.UI = fstest.MapFS{"index.html": {Data: []byte("<h1>demo</h1>")}}
 	c, _, cancel, done := startUnix(t, g, true)
-	defer func() { cancel(); <-done }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
 	if code, body := get(t, c, "/ui/index.html", nil); code != 200 || body != "<h1>demo</h1>" {
 		t.Fatalf("ui: %d %q", code, body)
 	}
@@ -137,13 +153,17 @@ func TestListenStaleAndLiveSocket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ln.(*net.UnixListener).SetUnlinkOnClose(false)
+	ul, ok := ln.(*net.UnixListener)
+	if !ok {
+		t.Fatalf("listener %T", ln)
+	}
+	ul.SetUnlinkOnClose(false)
 	_ = ln.Close()
 	ln2, err := Listen(stale, 0)
 	if err != nil {
 		t.Fatalf("stale socket not reclaimed: %v", err)
 	}
-	defer ln2.Close()
+	defer func() { _ = ln2.Close() }()
 
 	if _, err := Listen(stale, 0); err == nil || !strings.Contains(err.Error(), "in use") {
 		t.Fatalf("live socket: want in-use error, got %v", err)
@@ -162,6 +182,7 @@ func TestMainArguments(t *testing.T) {
 		{[]string{"serve"}, 2, "exactly one"},
 		{[]string{"serve", "--socket", "/tmp/x.sock", "--port", "1"}, 2, "exactly one"},
 		{[]string{"serve", "--port", "1", "--ui"}, 2, "has no UI"},
+		{[]string{"serve", "--port", "1", "--data", "/tmp"}, 2, "reads no data packages"},
 	}
 	for _, c := range cases {
 		var out, errOut bytes.Buffer
@@ -169,5 +190,25 @@ func TestMainArguments(t *testing.T) {
 		if code != c.code || !strings.Contains(out.String()+errOut.String(), c.out) {
 			t.Errorf("%v: code %d, out %q %q", c.args, code, out.String(), errOut.String())
 		}
+	}
+}
+
+func TestMainOpensTheDataDirectory(t *testing.T) {
+	g := testGear()
+	g.Handler = nil
+	got := ""
+	g.Open = func(dir string) (http.Handler, error) {
+		got = dir
+		return nil, errors.New("no packages here")
+	}
+	var out, errOut bytes.Buffer
+	if code := Main(g, []string{"serve", "--port", "1"}, &out, &errOut); code != 2 || !strings.Contains(errOut.String(), "needs --data") {
+		t.Fatalf("without --data: %d %q", code, errOut.String())
+	}
+	dir := t.TempDir()
+	out.Reset()
+	if code := Main(g, []string{"serve", "--port", "1", "--data", dir}, &out, &errOut); code != 1 || got != dir ||
+		!strings.Contains(out.String(), "no packages here") {
+		t.Fatalf("with --data: %d %q %q", code, got, out.String())
 	}
 }
