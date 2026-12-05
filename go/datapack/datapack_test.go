@@ -111,7 +111,7 @@ func TestInstallLoadAndMissing(t *testing.T) {
 	b, _ := FromCSV(table, "1", strings.NewReader(coloursCSV))
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(b) }))
 	defer srv.Close()
-	m := strings.NewReplacer("RELEASE", srv.URL, "SIZE", "0", "SHA", hash(b)).Replace(manifest)
+	m := strings.NewReplacer("RELEASE", srv.URL, "SIZE", fmt.Sprint(len(b)), "SHA", hash(b)).Replace(manifest)
 	dir := t.TempDir()
 	s, err := Load(dir, []byte(m), nil)
 	if err != nil {
@@ -142,7 +142,7 @@ func TestInstallLoadAndMissing(t *testing.T) {
 	if _, err := Load(dir, []byte(m), nil); err == nil || !strings.Contains(err.Error(), "holds colours") {
 		t.Fatalf("a file holding another table: %v", err)
 	}
-	bad := strings.NewReplacer("RELEASE", srv.URL, "SIZE", "0", "SHA", strings.Repeat("0", 64)).Replace(manifest)
+	bad := strings.NewReplacer("RELEASE", srv.URL, "SIZE", fmt.Sprint(len(b)), "SHA", strings.Repeat("0", 64)).Replace(manifest)
 	if err := Install(t.TempDir(), []byte(bad)); err == nil || !strings.Contains(err.Error(), "sha256") {
 		t.Fatalf("wrong sha256: %v", err)
 	}
@@ -230,13 +230,13 @@ func TestLoadOpensUnitsAtStartOrOnFirstUse(t *testing.T) {
 	de := table
 	de.Name = "words-country-DE"
 	b, _ := FromCSV(de, "1", strings.NewReader(coloursCSV))
-	m := `name: demo
+	m := fmt.Sprintf(`name: demo
 data:
-  - {name: words-country-DE, format: 1, version: "1", release: x, size: 0, sha256: x}
+  - {name: words-country-DE, format: 1, version: "1", release: x, size: %d, sha256: x}
   - {name: words-country-ES, format: 1, version: "1", release: x, size: 0, sha256: x}
-  - {name: words-lang-de, format: 1, version: "1", release: x, size: 0, sha256: x}
+  - {name: words-lang-de, format: 1, version: "1", release: x, size: %d, sha256: x}
 provided: []
-`
+`, len(b), len("damaged"))
 	dir := t.TempDir()
 	for name, body := range map[string][]byte{"words-country-DE": b, "words-lang-de": []byte("damaged")} {
 		if err := os.WriteFile(filepath.Join(dir, name+".gpk"), body, 0o600); err != nil {
@@ -283,5 +283,48 @@ func TestManifestRawFiles(t *testing.T) {
 		if _, err := ParseManifest([]byte("data:\n  - " + entry + "\n")); err == nil {
 			t.Errorf("%s accepted", entry)
 		}
+	}
+}
+
+func TestLoadRejectsAUnitWhoseSizeDiffersFromTheManifest(t *testing.T) {
+	b, err := FromCSV(table, "1", strings.NewReader(coloursCSV))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := []byte("\x00asm compiled library")
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "colours.gpk"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "lib.wasm"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manifest := func(packSize, rawSize int) []byte {
+		return fmt.Appendf(nil, "data:\n"+
+			"  - {name: colours, format: 1, version: \"1\", release: x, size: %d, sha256: x}\n"+
+			"  - {name: lib, file: lib.wasm, version: \"1\", release: x, size: %d, sha256: x}\n", packSize, rawSize)
+	}
+	s, err := Load(dir, manifest(len(b), len(raw)), nil)
+	if err != nil {
+		t.Fatalf("sizes as the manifest has them: %v", err)
+	}
+	if got, err := s.File("lib"); err != nil || !bytes.Equal(got, raw) {
+		t.Fatalf("raw file: %q %v", got, err)
+	}
+	if _, err := Load(dir, manifest(len(b)+1, len(raw)), nil); err == nil || !strings.Contains(err.Error(), "bytes") {
+		t.Errorf("start-up accepted a package of another size: %v", err)
+	}
+	if _, err := Load(dir, manifest(len(b), len(raw)-1), nil); err == nil || !strings.Contains(err.Error(), "bytes") {
+		t.Errorf("start-up accepted a raw file of another size: %v", err)
+	}
+	s, err = Load(dir, manifest(len(b)-1, len(raw)+1), func(string) bool { return true })
+	if err != nil {
+		t.Fatalf("lazy units are not opened at start-up: %v", err)
+	}
+	if _, err := s.Get("colours"); err == nil || errors.Is(err, ErrMissing) || !strings.Contains(err.Error(), "bytes") {
+		t.Errorf("lazy package of another size on first use: %v", err)
+	}
+	if _, err := s.File("lib"); err == nil || errors.Is(err, ErrMissing) || !strings.Contains(err.Error(), "bytes") {
+		t.Errorf("lazy raw file of another size on first use: %v", err)
 	}
 }

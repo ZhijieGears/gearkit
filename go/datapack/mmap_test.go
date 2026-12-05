@@ -3,6 +3,7 @@ package datapack
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -33,7 +34,7 @@ func TestInstallOverAnOpenPackage(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	m := strings.NewReplacer("RELEASE", "http://127.0.0.1:1/unused", "SIZE", "0", "SHA", hash(next)).Replace(manifest)
+	m := strings.NewReplacer("RELEASE", "http://127.0.0.1:1/unused", "SIZE", strconv.Itoa(len(next)), "SHA", hash(next)).Replace(manifest)
 	if err := Install(dir, []byte(m)); err != nil {
 		t.Fatal(err)
 	}

@@ -73,7 +73,9 @@ var (
 )
 
 // Set is the packages and raw files a Gear reads: each listed one is a unit that opens once, at Load or, for
-// those lazy reports, on first use (launchpad docs/platform/performance.md section 2).
+// those lazy reports, on first use (launchpad docs/platform/performance.md section 2). A released unit whose
+// file has another size than the manifest gives fails to open: setup checked its sha256 when it installed it, so a
+// size that differs means the file was replaced or damaged since; comparing the size costs no hashing.
 type Set struct {
 	dir   string
 	mu    sync.Mutex
@@ -83,6 +85,7 @@ type Set struct {
 type unit struct {
 	file      string
 	raw       bool
+	size      int64
 	installed bool
 	once      sync.Once
 	pack      *Pack
@@ -97,10 +100,10 @@ func Load(dir string, manifest []byte, lazy func(name string) bool) (*Set, error
 	}
 	s := &Set{dir: dir, units: map[string]*unit{}}
 	for _, d := range m.Data {
-		s.units[d.Name] = &unit{file: d.FileName(), raw: d.File != ""}
+		s.units[d.Name] = &unit{file: d.FileName(), raw: d.File != "", size: d.Size}
 	}
 	for _, p := range m.Provided {
-		s.units[p.Name] = &unit{file: p.Name + ".gpk"}
+		s.units[p.Name] = &unit{file: p.Name + ".gpk", size: -1}
 	}
 	names := slices.Sorted(maps.Keys(s.units))
 	for _, n := range names {
@@ -159,12 +162,22 @@ func (s *Set) unit(name string) (*unit, error) {
 				u.err = fmt.Errorf("data file %s: %w", name, err)
 				return
 			}
+			if err := u.checkSize(len(r.Bytes())); err != nil {
+				_ = r.Close()
+				u.err = fmt.Errorf("data file %s: %w", name, err)
+				return
+			}
 			s.mu.Lock()
 			u.data = r
 			s.mu.Unlock()
 			return
 		}
 		p, err := Open(s.dir, u.file)
+		if err == nil {
+			if err = u.checkSize(len(p.mapped.b)); err != nil {
+				_ = p.Close()
+			}
+		}
 		switch {
 		case err != nil:
 			u.err = fmt.Errorf("data package %s: %w", name, err)
@@ -178,6 +191,13 @@ func (s *Set) unit(name string) (*unit, error) {
 		}
 	})
 	return u, u.err
+}
+
+func (u *unit) checkSize(n int) error {
+	if u.size >= 0 && int64(n) != u.size {
+		return fmt.Errorf("%s has %d bytes, the manifest %d", u.file, n, u.size)
+	}
+	return nil
 }
 
 func (s *Set) Open(name string) error {

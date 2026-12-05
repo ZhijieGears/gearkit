@@ -295,7 +295,7 @@ func TestUnits(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "zx.wasm"), []byte("wasm"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	manifest := []byte("data:\n  - {name: zx, file: zx.wasm}\n  - {name: absent, file: absent.wasm}\n")
+	manifest := []byte("data:\n  - {name: zx, file: zx.wasm, size: 4}\n  - {name: absent, file: absent.wasm}\n")
 	for mode, c := range LoadModes() {
 		u := NewUnits(c)
 		s, err := u.Data(dir, manifest)
