@@ -328,3 +328,81 @@ func TestLoadRejectsAUnitWhoseSizeDiffersFromTheManifest(t *testing.T) {
 		t.Errorf("lazy raw file of another size on first use: %v", err)
 	}
 }
+
+func TestModels(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	model := []byte("onnx model weights")
+	data, models := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(models, "langid-lang-es.onnx"), model, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manifest := func(size int) []byte {
+		return fmt.Appendf(nil, "data: []\nmodels:\n"+
+			"  - {name: langid-lang-es, file: langid-lang-es.onnx, version: \"1\", release: http://127.0.0.1:1/unused, size: %d, sha256: %s}\n"+
+			"  - {name: absent, file: absent.onnx, version: \"1\", release: http://127.0.0.1:1/unused, size: 1, sha256: x}\n", size, hash(model))
+	}
+	s, err := LoadDirs(data, models, manifest(len(model)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.File("langid-lang-es"); err != nil || !bytes.Equal(got, model) {
+		t.Errorf("model: %q %v", got, err)
+	}
+	if _, err := s.File("absent"); !errors.Is(err, ErrMissing) {
+		t.Errorf("model not installed: %v", err)
+	}
+	if got := s.Installed(""); !slices.Equal(got, []string{"langid-lang-es"}) {
+		t.Errorf("installed %v", got)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Load(models, manifest(len(model)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.File("langid-lang-es"); !errors.Is(err, ErrMissing) {
+		t.Errorf("a model is never read from the data directory: %v", err)
+	}
+	if _, err := LoadDirs(data, models, manifest(len(model)+1), nil); err == nil || !strings.Contains(err.Error(), "bytes") {
+		t.Errorf("start-up accepted a model of another size: %v", err)
+	}
+	installed, err := SnapshotDirs(data, models, manifest(len(model)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(models, "langid-lang-es.onnx")); err != nil {
+		t.Fatal(err)
+	}
+	if got := installed.Check(); !slices.Equal(got, []string{"langid-lang-es.onnx: missing"}) {
+		t.Errorf("health of a deleted model: %v", got)
+	}
+	if err := Store(model); err != nil {
+		t.Fatal(err)
+	}
+	only := strings.SplitAfter(string(manifest(len(model))), "unused, size: "+fmt.Sprint(len(model))+", sha256: "+hash(model)+"}\n")[0]
+	if err := InstallDirs(data, models, []byte(only)); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(models, "langid-lang-es.onnx")); err != nil || !bytes.Equal(got, model) {
+		t.Errorf("installed model: %q %v", got, err)
+	}
+	if entries, _ := os.ReadDir(data); len(entries) != 0 {
+		t.Errorf("a model installed into the data directory: %v", entries)
+	}
+}
+
+func TestManifestModels(t *testing.T) {
+	for entry, ok := range map[string]bool{
+		"models: [{name: m, file: m.onnx}]":                                  true,
+		"models: [{name: m}]":                                                false,
+		"models: [{name: m, file: a/m.onnx}]":                                false,
+		"models: [{name: m, file: m.onnx, format: 1}]":                       false,
+		"models: [{name: m, file: .m}]":                                      false,
+		"data: [{name: m, file: m.wasm}]\nmodels: [{name: m, file: m.onnx}]": false,
+	} {
+		if _, err := ParseManifest([]byte(entry)); (err == nil) != ok {
+			t.Errorf("%s: %v", entry, err)
+		}
+	}
+}

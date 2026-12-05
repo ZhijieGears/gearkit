@@ -146,7 +146,7 @@ func Main(g Gear, args []string, stdout, stderr io.Writer) int {
 	log := slog.New(slog.NewJSONHandler(stdout, nil)).With("gear", g.Name, "version", g.Version)
 	slog.SetDefault(log)
 	if len(args) == 0 {
-		_, _ = fmt.Fprintf(stderr, "usage: gear-%s serve [--socket PATH | --port N] [--ui] [--data DIR [--fetch]] [--config FILE] | version\n", g.Name)
+		_, _ = fmt.Fprintf(stderr, "usage: gear-%s serve [--socket PATH | --port N] [--ui] [--data DIR] [--models DIR] [--fetch] [--config FILE] | version\n", g.Name)
 		return 2
 	}
 	switch args[0] {
@@ -164,7 +164,8 @@ func Main(g Gear, args []string, stdout, stderr io.Writer) int {
 	port := fl.Int("port", 0, "listen on this TCP port")
 	ui := fl.Bool("ui", false, "serve the standalone UI under /ui/")
 	data := fl.String("data", "", "directory of the data packages, <name>.gpk")
-	fetch := fl.Bool("fetch", false, "download the tested version of every published data package the directory lacks")
+	models := fl.String("models", "", "directory of the models the manifest lists")
+	fetch := fl.Bool("fetch", false, "download the tested version of every published data package, raw file and model the directories lack")
 	configFile := fl.String("config", "", "the Gear's config, a JSON object (lazy: units loaded on first use); passed to Open")
 	if err := fl.Parse(args[1:]); err != nil {
 		return 2
@@ -174,7 +175,7 @@ func Main(g Gear, args []string, stdout, stderr io.Writer) int {
 		log.Error("manifest", "err", err)
 		return 1
 	}
-	needsData := len(m.Data)+len(m.Provided) > 0
+	needsData, needsModels := len(m.Data)+len(m.Provided) > 0, len(m.Models) > 0
 	switch {
 	case (g.Open == nil) == (g.Handler == nil):
 		_, _ = fmt.Fprintf(stderr, "gear %s must give exactly one of Open and Handler\n", g.Name)
@@ -185,12 +186,18 @@ func Main(g Gear, args []string, stdout, stderr io.Writer) int {
 	case !needsData && *data != "":
 		_, _ = fmt.Fprintf(stderr, "gear %s reads no data packages\n", g.Name)
 		return 2
+	case needsModels && *models == "":
+		_, _ = fmt.Fprintf(stderr, "gear %s needs --models DIR\n", g.Name)
+		return 2
+	case !needsModels && *models != "":
+		_, _ = fmt.Fprintf(stderr, "gear %s lists no models\n", g.Name)
+		return 2
 	case g.Open == nil && *configFile != "":
 		_, _ = fmt.Fprintf(stderr, "gear %s takes no config\n", g.Name)
 		return 2
 	}
-	if *fetch && *data == "" {
-		_, _ = fmt.Fprintln(stderr, "--fetch needs --data DIR")
+	if *fetch && *data == "" && *models == "" {
+		_, _ = fmt.Fprintln(stderr, "--fetch needs --data DIR or --models DIR")
 		return 2
 	}
 	if (*socket == "") == (*port == 0) {
@@ -212,17 +219,18 @@ func Main(g Gear, args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 	}
+	config.Models = *models
 	var health func() []string
-	if *data != "" {
+	if *data != "" || *models != "" {
 		if *fetch {
-			if err := datapack.Install(*data, g.Manifest); err != nil {
-				log.Error("fetch data packages", "err", err)
+			if err := datapack.InstallDirs(*data, *models, g.Manifest); err != nil {
+				log.Error("fetch data packages and models", "err", err)
 				return 1
 			}
 		}
-		installed, err := datapack.Snapshot(*data, g.Manifest)
+		installed, err := datapack.SnapshotDirs(*data, *models, g.Manifest)
 		if err != nil {
-			log.Error("data packages", "err", err)
+			log.Error("data packages and models", "err", err)
 			return 1
 		}
 		health = installed.Check

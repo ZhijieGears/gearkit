@@ -7,38 +7,48 @@ import (
 	"path/filepath"
 )
 
-// Installed are the data files in a directory when the Gear started. Check finds a file deleted or changed since
+// Installed are the data files and models when the Gear started. Check finds a file deleted or changed since
 // by its size alone, without hashing or loading it: setup checked the sha256 when it installed the file
 // (launchpad docs/platform/performance.md section 2).
 type Installed struct {
-	dir   string
 	files []installedFile
 }
 
 type installedFile struct {
-	name string
-	size int64
+	dir, name string
+	size      int64
 }
 
 func Snapshot(dir string, manifest []byte) (*Installed, error) {
+	return SnapshotDirs(dir, "", manifest)
+}
+
+func SnapshotDirs(dataDir, modelDir string, manifest []byte) (*Installed, error) {
 	m, err := ParseManifest(manifest)
 	if err != nil {
 		return nil, err
 	}
-	var names []string
+	var files []installedFile
 	for _, d := range m.Data {
-		names = append(names, d.FileName())
+		files = append(files, installedFile{dir: dataDir, name: d.FileName()})
 	}
 	for _, p := range m.Provided {
-		names = append(names, p.Name+".gpk")
+		files = append(files, installedFile{dir: dataDir, name: p.Name + ".gpk"})
 	}
-	in := &Installed{dir: dir}
-	for _, n := range names {
-		switch st, err := os.Stat(filepath.Join(dir, n)); {
+	for _, d := range m.Models {
+		files = append(files, installedFile{dir: modelDir, name: d.File})
+	}
+	in := &Installed{}
+	for _, f := range files {
+		if f.dir == "" {
+			continue
+		}
+		switch st, err := os.Stat(filepath.Join(f.dir, f.name)); {
 		case err == nil:
-			in.files = append(in.files, installedFile{n, st.Size()})
+			f.size = st.Size()
+			in.files = append(in.files, f)
 		case !errors.Is(err, os.ErrNotExist):
-			return nil, fmt.Errorf("data %s: %w", n, err)
+			return nil, fmt.Errorf("data %s: %w", f.name, err)
 		}
 	}
 	return in, nil
@@ -47,7 +57,7 @@ func Snapshot(dir string, manifest []byte) (*Installed, error) {
 func (in *Installed) Check() []string {
 	var out []string
 	for _, f := range in.files {
-		st, err := os.Stat(filepath.Join(in.dir, f.name))
+		st, err := os.Stat(filepath.Join(f.dir, f.name))
 		switch {
 		case errors.Is(err, os.ErrNotExist):
 			out = append(out, f.name+": missing")

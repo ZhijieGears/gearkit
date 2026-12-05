@@ -41,9 +41,12 @@ type Provided struct {
 	Keys    map[string][]string `yaml:"keys"`
 }
 
+// Manifest is what gearkit reads of a Gear's gear.yaml. Models are released like raw files and loaded like them, but
+// installed in their own directory (launchpad docs/platform/gears.md section 3.3: setup's .gears/models).
 type Manifest struct {
 	Data     []Published `yaml:"data"`
 	Provided []Provided  `yaml:"provided"`
+	Models   []Published `yaml:"models"`
 }
 
 func ParseManifest(b []byte) (Manifest, error) {
@@ -64,7 +67,30 @@ func ParseManifest(b []byte) (Manifest, error) {
 			return m, fmt.Errorf("manifest: provided table %s has format %d, gearkit reads %d", p.Name, p.Format, Format)
 		}
 	}
+	for _, d := range m.Models {
+		if d.File == "" || d.Format != 0 || d.File != filepath.Base(d.File) || strings.HasPrefix(d.File, ".") {
+			return m, fmt.Errorf("manifest: model %s needs a plain file name and has no format", d.Name)
+		}
+	}
+	names := map[string]bool{}
+	for _, n := range m.unitNames() {
+		if names[n] {
+			return m, fmt.Errorf("manifest: %s is listed twice among data, provided and models", n)
+		}
+		names[n] = true
+	}
 	return m, nil
+}
+
+func (m Manifest) unitNames() []string {
+	var out []string
+	for _, d := range slices.Concat(m.Data, m.Models) {
+		out = append(out, d.Name)
+	}
+	for _, p := range m.Provided {
+		out = append(out, p.Name)
+	}
+	return out
 }
 
 var (
@@ -72,17 +98,17 @@ var (
 	ErrUnknown = errors.New("no such data package")
 )
 
-// Set is the packages and raw files a Gear reads: each listed one is a unit that opens once, at Load or, for
+// Set is the packages, raw files and models a Gear reads: each listed one is a unit that opens once, at Load or, for
 // those lazy reports, on first use (launchpad docs/platform/performance.md section 2). A released unit whose
 // file has another size than the manifest gives fails to open: setup checked its sha256 when it installed it, so a
 // size that differs means the file was replaced or damaged since; comparing the size costs no hashing.
 type Set struct {
-	dir   string
 	mu    sync.Mutex
 	units map[string]*unit
 }
 
 type unit struct {
+	dir       string
 	file      string
 	raw       bool
 	size      int64
@@ -94,24 +120,31 @@ type unit struct {
 }
 
 func Load(dir string, manifest []byte, lazy func(name string) bool) (*Set, error) {
+	return LoadDirs(dir, "", manifest, lazy)
+}
+
+func LoadDirs(dataDir, modelDir string, manifest []byte, lazy func(name string) bool) (*Set, error) {
 	m, err := ParseManifest(manifest)
 	if err != nil {
 		return nil, err
 	}
-	s := &Set{dir: dir, units: map[string]*unit{}}
+	s := &Set{units: map[string]*unit{}}
 	for _, d := range m.Data {
-		s.units[d.Name] = &unit{file: d.FileName(), raw: d.File != "", size: d.Size}
+		s.units[d.Name] = &unit{dir: dataDir, file: d.FileName(), raw: d.File != "", size: d.Size}
 	}
 	for _, p := range m.Provided {
-		s.units[p.Name] = &unit{file: p.Name + ".gpk", size: -1}
+		s.units[p.Name] = &unit{dir: dataDir, file: p.Name + ".gpk", size: -1}
+	}
+	for _, d := range m.Models {
+		s.units[d.Name] = &unit{dir: modelDir, file: d.File, raw: true, size: d.Size}
 	}
 	names := slices.Sorted(maps.Keys(s.units))
 	for _, n := range names {
 		u := s.units[n]
-		if dir == "" {
+		if u.dir == "" {
 			continue
 		}
-		switch _, err := os.Stat(filepath.Join(dir, u.file)); {
+		switch _, err := os.Stat(filepath.Join(u.dir, u.file)); {
 		case err == nil:
 			u.installed = true
 		case !errors.Is(err, os.ErrNotExist):
@@ -157,7 +190,7 @@ func (s *Set) unit(name string) (*unit, error) {
 	}
 	u.once.Do(func() {
 		if u.raw {
-			r, err := OpenRaw(s.dir, u.file)
+			r, err := OpenRaw(u.dir, u.file)
 			if err != nil {
 				u.err = fmt.Errorf("data file %s: %w", name, err)
 				return
@@ -172,7 +205,7 @@ func (s *Set) unit(name string) (*unit, error) {
 			s.mu.Unlock()
 			return
 		}
-		p, err := Open(s.dir, u.file)
+		p, err := Open(u.dir, u.file)
 		if err == nil {
 			if err = u.checkSize(len(p.mapped.b)); err != nil {
 				_ = p.Close()
@@ -243,12 +276,33 @@ func Install(dir string, manifest []byte) error {
 	if err != nil {
 		return err
 	}
+	return install(dir, m.Data)
+}
+
+func InstallDirs(dataDir, modelDir string, manifest []byte) error {
+	m, err := ParseManifest(manifest)
+	if err != nil {
+		return err
+	}
+	if len(m.Models) > 0 && modelDir == "" {
+		return errors.New("the manifest lists models: give the models directory")
+	}
+	if err := install(dataDir, m.Data); err != nil {
+		return err
+	}
+	return install(modelDir, m.Models)
+}
+
+func install(dir string, files []Published) error {
+	if len(files) == 0 {
+		return nil
+	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = root.Close() }()
-	for _, d := range m.Data {
+	for _, d := range files {
 		name := d.FileName()
 		if b, err := root.ReadFile(name); err == nil && hash(b) == d.SHA256 {
 			continue

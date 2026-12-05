@@ -15,10 +15,13 @@ import (
 
 // Config is a Gear's configuration: a JSON object in the shape of the manifest's config schema. Every Gear
 // reads lazy, the units that load on first use instead of at start-up (launchpad
-// docs/platform/performance.md section 2); the rest of the object is the Gear's own.
+// docs/platform/performance.md section 2); the rest of the object is the Gear's own. Models is not in the object:
+// it is the directory of the manifest's models, set by serve --models and by launchpad to setup's .gears/models
+// (launchpad docs/platform/gears.md section 3.3).
 type Config struct {
-	Lazy []string `json:"lazy,omitempty"`
-	Raw  json.RawMessage
+	Lazy   []string `json:"lazy,omitempty"`
+	Raw    json.RawMessage
+	Models string `json:"-"`
 }
 
 func ParseConfig(b []byte) (Config, error) {
@@ -84,7 +87,7 @@ func (u *Units) Data(dir string, manifest []byte) (*datapack.Set, error) {
 	if u.data != nil {
 		return nil, errors.New("gearkit: Units.Data called twice")
 	}
-	s, err := datapack.Load(dir, manifest, u.config.IsLazy)
+	s, err := datapack.LoadDirs(dir, u.config.Models, manifest, u.config.IsLazy)
 	if err != nil {
 		return nil, err
 	}

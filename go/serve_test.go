@@ -337,6 +337,58 @@ func TestUnits(t *testing.T) {
 	Unit(u, "a", func() (int, error) { return 1, nil })
 }
 
+func TestUnitsLoadModelsFromTheConfiguredDirectory(t *testing.T) {
+	data, models := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(models, "m.onnx"), []byte("weights"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manifest := []byte("models:\n  - {name: m, file: m.onnx, size: 7}\n")
+	for mode, c := range LoadModes() {
+		c.Models = models
+		u := NewUnits(c)
+		s, err := u.Data(data, manifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := u.Names(); !slices.Equal(got, []string{"m"}) {
+			t.Errorf("%s: names %v", mode, got)
+		}
+		if b, err := s.File("m"); err != nil || string(b) != "weights" {
+			t.Errorf("%s: model: %q %v", mode, b, err)
+		}
+		_ = s.Close()
+	}
+	s, err := NewUnits(Config{}).Data(data, manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.File("m"); !errors.Is(err, datapack.ErrMissing) {
+		t.Errorf("without a models directory: %v", err)
+	}
+}
+
+func TestMainGivesTheModelsDirectory(t *testing.T) {
+	g := testGear()
+	g.Handler = nil
+	g.Manifest = []byte("name: demo\nmodels:\n  - {name: m, file: m.onnx, version: '1', release: https://x/m.onnx, size: 1, sha256: ab}\n")
+	data, models := "unset", "unset"
+	g.Open = func(dir string, c Config) (http.Handler, error) {
+		data, models = dir, c.Models
+		return nil, errors.New("opened")
+	}
+	var out, errOut bytes.Buffer
+	if code := Main(g, []string{"serve", "--port", "1"}, &out, &errOut); code != 2 || !strings.Contains(errOut.String(), "needs --models") {
+		t.Fatalf("without --models: %d %q", code, errOut.String())
+	}
+	dir := t.TempDir()
+	if code := Main(g, []string{"serve", "--port", "1", "--models", dir}, &out, &errOut); code != 1 || data != "" || models != dir {
+		t.Fatalf("with --models: %d data %q models %q %q", code, data, models, errOut.String())
+	}
+	if code := Main(testGear(), []string{"serve", "--port", "1", "--models", dir}, &out, &errOut); code != 2 || !strings.Contains(errOut.String(), "lists no models") {
+		t.Fatalf("a Gear without models given --models: %d %q", code, errOut.String())
+	}
+}
+
 func TestConfig(t *testing.T) {
 	c, err := ParseConfig([]byte(`{"lazy":["entityforms-lang-*"],"own":1}`))
 	if err != nil || !c.IsLazy("entityforms-lang-de") || c.IsLazy("entityforms-country-DE") || string(c.Raw) != `{"lazy":["entityforms-lang-*"],"own":1}` {
