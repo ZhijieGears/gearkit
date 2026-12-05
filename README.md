@@ -4,7 +4,7 @@
 
 | 文件夹 | 内容 | 谁用 |
 | --- | --- | --- |
-| `go/` | Go 模块 `github.com/ZhijieGears/gearkit/go`：单独运行的入口（`serve --socket PATH` 或 `--port N`、`--ui`、`--data DIR [--fetch]`、`version`）、`/healthz`、`/manifest`、`Gear-Timeout` 头（剩余的时间预算，毫秒，作为请求的截止时间）、生成的服务拒绝的请求统一回 problem（RFC 9457，带 `code` 与 `retryable`）、优雅退出、JSON 日志 | Go 的 Gear |
+| `go/` | Go 模块 `github.com/ZhijieGears/gearkit/go`：单独运行的入口（`serve --socket PATH` 或 `--port N`、`--ui`、`--data DIR [--fetch]`、`--config FILE`、`version`）、配置与加载单位、`/healthz`、`/manifest`、`Gear-Timeout` 头（剩余的时间预算，毫秒，作为请求的截止时间）、生成的服务拒绝的请求统一回 problem（RFC 9457，带 `code` 与 `retryable`）、优雅退出、JSON 日志 | Go 的 Gear |
 | `go/datapack` | 数据包 `.gpk` 的读写、按清单打开与缓存下载；项目提供的表从 CSV 构建 | 读数据包的 Go 的 Gear |
 | `go/datapack/build` | 数据包构建程序的命令行：取回来源、从存档构建、从 CSV 构建 | 各 Gear 的 `data/build` |
 
@@ -19,15 +19,19 @@
   - 精确索引（元数据的 `keys`：索引名 → 列）：条目按代码再按起始日期排好序，找值等于键的行。
   - 范围索引（元数据的 `ranges`：索引名 → `encoding`、`start` 列、`end` 列，两端都含）：找范围含着键的行，例如 IP 地址落在哪一段。构建时用全部行（不论哪段时间）的起点与终点的下一个把键空间切成小段，每行给它盖住的每个小段一个条目（小段起点、行的终点、行号）；查时找不大于键的最后一个小段，留下终点不小于键的行。这样不同时期的范围可以任意交错，查一次仍是一次二分。同一小段上两段时间重叠的行，构建时报错。
   - 键的编码：范围的起止两列在包里存编码后的字节（比存文字小：DB-IP 国家表 2026-12 一期存文字约 56 MB，存字节 44 MB），`Value` 读出时还原成文字。`ip` 是一个族字节加 4 或 16 个地址字节，IPv4 与 IPv6 分开排（来源用 `::/3` 这类范围盖住 IPv6 空间，含 IPv4 映射地址），IPv4 映射的 IPv6 地址（RFC 4291 2.5.5.2 节）按它的 IPv4 地址查。
+- **按国家、按语言拆开的表**（launchpad `docs/platform/gears.md` 3.3 节）：一个单位一个包，`<表>-country-<CC>`、`<表>-lang-<语言>`、`<表>-common`（`datapack.CountryPackage`、`LangPackage`、`CommonPackage`），同一个标签 `data/<表>/<版本>`，版本是整张表的来源最晚的取回日期。构建程序的 `Recipe.Units` 列出单位，`Recipe.Unit(单位)` 给出那个包的许可、署名、读哪些记下的文件（包的来源只列这些）与怎样建行；来源目录整张表一个。
 - **清单**：`data:` 列出 Gear 发布的包（`name`、`format`、测过的 `version`、`release` 地址、`size`、`sha256`、`license`、`attribution`：许可要求的署名，同样写进包的元数据与 Release 说明）；`provided:` 列出要由项目提供的表（`name`、`format`、CSV 的 `columns`、`keys`：每个索引用哪几列）。
-- **运行**：读数据包的 Gear 给 `gearkit.Gear` 的 `Open` 而不是 `Handler`；`serve --data DIR` 用目录调它，目录里放 `<名字>.gpk`。`datapack.Load` 按清单打开目录里有的包，`Set.Get` 对没装上的返回 `datapack.ErrMissing`，回成 `gear.data_missing`。单独部署时 `--fetch` 先把目录里缺的已发布的包按清单下载进来；由看管拉起时不加，目录由 `setup` 照项目的锁装好。
+- **运行**：读数据包的 Gear 给 `gearkit.Gear` 的 `Open` 而不是 `Handler`；`serve --data DIR [--config FILE]` 用目录与配置调它，目录里放 `<名字>.gpk`。每个包是一个加载单位（launchpad `docs/platform/performance.md` 第 2 节）：`datapack.Load(目录, 清单, lazy)` 在启动时打开装上的包，`lazy` 认为懒加载的留到第一次 `Set.Get` 才打开；`Set.Get` 对没装上的返回 `datapack.ErrMissing`，回成 `gear.data_missing`；`Set.Installed(前缀)` 列出装上的包，例如一张拆开的表装了哪些国家。
+- **配置与加载单位**：配置是一个 JSON 对象，形状照清单的 `config`，`serve --config FILE` 读进来交给 `Open`。各 Gear 共用的一项是 `lazy`：第一次用到时才加载的单位，`path.Match` 的模式（例如 `["entityforms-lang-*"]`），默认都在启动时加载；其余是 Gear 自己的设置（`Config.Raw`）。Gear 从代码或数据建出来的东西（规则表、派生的索引）用 `gearkit.Unit` 登记成单位，`Units.Start` 在启动时加载不懒的；数据包本身按同一个配置交给 `datapack.Load`（`Config.IsLazy`）。测试用 `gearkit.LoadModes()` 在两种方式下各跑一遍。单独部署时 `--fetch` 先把目录里缺的已发布的包按清单下载进来；由看管拉起时不加，目录由 `setup` 照项目的锁装好。
 - **打开与写入**（只支持 Unix）：`datapack.Open` 用 mmap 只读映射文件，只解析开头。文件页在页缓存里，可以回收，映射同一文件的进程共用，不占 Go 的堆；`Pack.Close`、`Set.Close` 解除映射，之后不能再用。理由是 refcodes 的实测：100 万行的表，读进内存约 17 ms、69 MB 堆，映射约 25 µs、几乎不占堆，查询在波动之内相同（refcodes 的 `candidates.yaml`）。Gear 只跑在 Unix 上；要 Windows 时再写它的实现。映射着的文件被原地改写会让进程崩溃（SIGBUS），所以写数据包一律用 `datapack.WriteFile`：同一目录里的临时文件，fsync，改名替换。`Install`、缓存与构建的输出都这样写，已经打开的包照样读旧的那一份。
 - **缓存与测试**：`datapack.Fetch` 按 sha256 先找 `<用户缓存目录>/gears/data/<sha256>.gpk`，没有再从 `release` 下载并核对；`datapack.Install` 把清单里测过的版本装进一个目录（目录里已有的同名包 sha256 不同就替换），测试与基准都用它。
 - **构建**（`datapack/build`，各 Gear 的 `data/build` 调 `build.Main`；每个表一份 `build.Recipe`：许可、署名、某天来源提供哪些文件、怎样从记下的文件建行）：
   - `fetch <表> <来源目录>` 下载来源当天提供的文件，在 `sources.json` 记文件名、网址、取回日期与 sha256。来源目录是构建要读的存档：内容没变的文件不改记录；构建程序不再提供的文件删掉（Git 的历史里还有）；有一个下载失败就什么都不改。
   - `build <表> <来源目录> <输出目录>` 只读来源目录、核对每个记下的文件的哈希，同样的来源得到同样的字节，版本是最晚的取回日期。项目提供的表也可以有取回官方来源的构建程序（项目自己取、自己构建），它的列与索引只来自清单的 `provided`。
   - `csv <表> <文件.csv> <输出目录>` 按清单的 `provided` 从项目的 CSV 构建，CSV 的表头是那些列加 `valid_from`、`valid_to`（`YYYY-MM-DD`，空的不封口）。
-  - `release <表> <文件.gpk>` 核对清单的 `data:` 列的正是这个包（版本、大小、sha256、许可、署名），印出 Release 说明：署名、许可与每个来源。
+  - `build` 对拆开的表一次建出全部单位的包，每个包印一行（名字、版本、大小、sha256）。
+  - `release <表> <文件.gpk | 目录>` 核对清单的 `data:` 列的正是这个包，或目录里这张表的每个包（版本、大小、sha256、许可、署名；清单列了而目录里没有、目录里有而清单没列都报错），印出 Release 说明：每种署名与许可一次（几个包时写明覆盖哪些包），每个来源一次。
+  - `list <表> <目录> <仓库地址> <gear.yaml>` 把目录里这张表的包写成 `gear.yaml` 的 `data:` 条目（块式写法；Release 地址是 `<仓库地址>/releases/download/data/<表>/<版本>/<包>.gpk`），替换这张表原有的条目，文件的其余部分不动。
   - 构建的结果同时放进缓存。
 - **快照**（只问“现在”的数据，例如 IP 归属地；launchpad `docs/platform/gears.md` 3.3 节）：构建程序的 `Recipe.Snapshot` 为真时，包只是来源最新的一期，元数据记 `snapshot: true`，每行都不封口（有一行带期间，构建时报错），查询不按日期。构建程序只提供最新的一期，所以存档里只有这一期。需要时手动取一期、发一版。
 - **只到年或月的日期**：来源只给出年或年月时，表的构建程序取那一年或那个月的第一天，并在构建程序里写明是哪些日期。理由：格式只存日，查询的结果是确定的；在那一年（月）里的日期按变更以后的状态回答，与来源能确定的最早的一天一致；另存精度会让每个调用方都要处理“说不准”的结果，而来源本身给不出更多。

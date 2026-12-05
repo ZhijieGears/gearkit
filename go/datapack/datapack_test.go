@@ -113,7 +113,7 @@ func TestInstallLoadAndMissing(t *testing.T) {
 	defer srv.Close()
 	m := strings.NewReplacer("RELEASE", srv.URL, "SIZE", "0", "SHA", hash(b)).Replace(manifest)
 	dir := t.TempDir()
-	s, err := Load(dir, []byte(m))
+	s, err := Load(dir, []byte(m), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestInstallLoadAndMissing(t *testing.T) {
 	if err := Install(dir, []byte(m)); err != nil {
 		t.Fatal(err)
 	}
-	s, err = Load(dir, []byte(m))
+	s, err = Load(dir, []byte(m), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +139,7 @@ func TestInstallLoadAndMissing(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "sizes.gpk"), b, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Load(dir, []byte(m)); err == nil || !strings.Contains(err.Error(), "holds colours") {
+	if _, err := Load(dir, []byte(m), nil); err == nil || !strings.Contains(err.Error(), "holds colours") {
 		t.Fatalf("a file holding another table: %v", err)
 	}
 	bad := strings.NewReplacer("RELEASE", srv.URL, "SIZE", "0", "SHA", strings.Repeat("0", 64)).Replace(manifest)
@@ -222,6 +222,55 @@ func TestRangeIndex(t *testing.T) {
 	for _, r := range [][2]string{{"1.0.0.9", "1.0.0.1"}, {"1.0.0.0", "::1"}, {"1.0.0.0", ""}} {
 		if _, err := Build(meta, []Row{ipRow(OpenFrom, OpenTo, r[0], r[1], "AU")}); err == nil {
 			t.Errorf("range %q was accepted", r)
+		}
+	}
+}
+
+func TestLoadOpensUnitsAtStartOrOnFirstUse(t *testing.T) {
+	de := table
+	de.Name = "words-country-DE"
+	b, _ := FromCSV(de, "1", strings.NewReader(coloursCSV))
+	m := `name: demo
+data:
+  - {name: words-country-DE, format: 1, version: "1", release: x, size: 0, sha256: x}
+  - {name: words-country-ES, format: 1, version: "1", release: x, size: 0, sha256: x}
+  - {name: words-lang-de, format: 1, version: "1", release: x, size: 0, sha256: x}
+provided: []
+`
+	dir := t.TempDir()
+	for name, body := range map[string][]byte{"words-country-DE": b, "words-lang-de": []byte("damaged")} {
+		if err := os.WriteFile(filepath.Join(dir, name+".gpk"), body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Load(dir, []byte(m), nil); err == nil {
+		t.Fatal("start-up accepted a damaged package")
+	}
+	s, err := Load(dir, []byte(m), func(name string) bool { return strings.HasPrefix(name, "words-lang-") })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Installed(CountryPackage("words", "")); !slices.Equal(got, []string{"words-country-DE"}) {
+		t.Errorf("installed countries %v", got)
+	}
+	if _, err := s.Get("words-country-ES"); !errors.Is(err, ErrMissing) {
+		t.Errorf("country not installed: %v", err)
+	}
+	if _, err := s.Get(LangPackage("words", "de")); err == nil || errors.Is(err, ErrMissing) {
+		t.Errorf("damaged lazy package on first use: %v", err)
+	}
+	if p, err := s.Get("words-country-DE"); err != nil || p.Meta.Name != "words-country-DE" {
+		t.Errorf("eager package: %v", err)
+	}
+}
+
+func TestUnitNames(t *testing.T) {
+	for name, ok := range map[string]bool{
+		"words": true, "words-country-CN": true, "words-lang-zh-Hant": true, "words-common": true, "words-country-cn": false,
+		"words-lang-ZH": false, "words-text": false, "wordsmith": false,
+	} {
+		if OfTable(name, "words") != ok {
+			t.Errorf("%s of words: %v", name, !ok)
 		}
 	}
 }

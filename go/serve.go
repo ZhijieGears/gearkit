@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"syscall"
 	"time"
@@ -26,7 +27,7 @@ type Gear struct {
 	Version  string
 	Manifest []byte
 	Handler  http.Handler
-	Open     func(dataDir string) (http.Handler, error)
+	Open     func(dataDir string, c Config) (http.Handler, error)
 	UI       fs.FS
 }
 
@@ -130,7 +131,7 @@ func Main(g Gear, args []string, stdout, stderr io.Writer) int {
 	log := slog.New(slog.NewJSONHandler(stdout, nil)).With("gear", g.Name, "version", g.Version)
 	slog.SetDefault(log)
 	if len(args) == 0 {
-		_, _ = fmt.Fprintf(stderr, "usage: gear-%s serve [--socket PATH | --port N] [--ui] [--data DIR [--fetch]] | version\n", g.Name)
+		_, _ = fmt.Fprintf(stderr, "usage: gear-%s serve [--socket PATH | --port N] [--ui] [--data DIR [--fetch]] [--config FILE] | version\n", g.Name)
 		return 2
 	}
 	switch args[0] {
@@ -149,6 +150,7 @@ func Main(g Gear, args []string, stdout, stderr io.Writer) int {
 	ui := fl.Bool("ui", false, "serve the standalone UI under /ui/")
 	data := fl.String("data", "", "directory of the data packages, <name>.gpk")
 	fetch := fl.Bool("fetch", false, "download the tested version of every published data package the directory lacks")
+	configFile := fl.String("config", "", "the Gear's config, a JSON object (lazy: units loaded on first use)")
 	if err := fl.Parse(args[1:]); err != nil {
 		return 2
 	}
@@ -172,6 +174,17 @@ func Main(g Gear, args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "gear %s has no UI\n", g.Name)
 		return 2
 	}
+	config := Config{Raw: []byte("{}")}
+	if *configFile != "" {
+		b, err := readFile(*configFile)
+		if err == nil {
+			config, err = ParseConfig(b)
+		}
+		if err != nil {
+			log.Error("read config", "err", err)
+			return 1
+		}
+	}
 	if g.Open != nil {
 		if *fetch {
 			if err := datapack.Install(*data, g.Manifest); err != nil {
@@ -179,7 +192,7 @@ func Main(g Gear, args []string, stdout, stderr io.Writer) int {
 				return 1
 			}
 		}
-		h, err := g.Open(*data)
+		h, err := g.Open(*data, config)
 		if err != nil {
 			log.Error("open data packages", "err", err)
 			return 1
@@ -200,4 +213,13 @@ func Main(g Gear, args []string, stdout, stderr io.Writer) int {
 	}
 	log.Info("stopped")
 	return 0
+}
+
+func readFile(name string) ([]byte, error) {
+	root, err := os.OpenRoot(filepath.Dir(name))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	return root.ReadFile(filepath.Base(name))
 }

@@ -196,9 +196,9 @@ func TestMainArguments(t *testing.T) {
 func TestMainOpensTheDataDirectory(t *testing.T) {
 	g := testGear()
 	g.Handler = nil
-	got := ""
-	g.Open = func(dir string) (http.Handler, error) {
-		got = dir
+	got, lazy := "", []string(nil)
+	g.Open = func(dir string, c Config) (http.Handler, error) {
+		got, lazy = dir, c.Lazy
 		return nil, errors.New("no packages here")
 	}
 	var out, errOut bytes.Buffer
@@ -210,5 +210,46 @@ func TestMainOpensTheDataDirectory(t *testing.T) {
 	if code := Main(g, []string{"serve", "--port", "1", "--data", dir}, &out, &errOut); code != 1 || got != dir ||
 		!strings.Contains(out.String(), "no packages here") {
 		t.Fatalf("with --data: %d %q %q", code, got, out.String())
+	}
+	config := filepath.Join(dir, "config.json")
+	for body, code := range map[string]int{`{"lazy":["tzdb","entityforms-*"]}`: 1, `{"lazy":["["]}`: 1, `[1]`: 1} {
+		if err := os.WriteFile(config, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		lazy = nil
+		c := Main(g, []string{"serve", "--port", "1", "--data", dir, "--config", config}, &out, &errOut)
+		opened := strings.Contains(out.String(), "no packages here")
+		if c != code || opened != (body == `{"lazy":["tzdb","entityforms-*"]}`) || opened && len(lazy) != 2 {
+			t.Errorf("config %s: %d %v %q", body, c, lazy, out.String())
+		}
+	}
+}
+
+func TestConfig(t *testing.T) {
+	c, err := ParseConfig([]byte(`{"lazy":["entityforms-lang-*"],"own":1}`))
+	if err != nil || !c.IsLazy("entityforms-lang-de") || c.IsLazy("entityforms-country-DE") || string(c.Raw) != `{"lazy":["entityforms-lang-*"],"own":1}` {
+		t.Fatalf("%+v %v", c, err)
+	}
+	if c, err := ParseConfig(nil); err != nil || c.IsLazy("x") || string(c.Raw) != "{}" {
+		t.Fatalf("empty: %+v %v", c, err)
+	}
+	u := NewUnits(Config{Lazy: []string{"late"}})
+	var loaded []string
+	early := Unit(u, "early", func() (int, error) { loaded = append(loaded, "early"); return 1, nil })
+	late := Unit(u, "late", func() (int, error) { loaded = append(loaded, "late"); return 2, nil })
+	if err := u.Start(); err != nil || strings.Join(loaded, ",") != "early" {
+		t.Fatalf("start: %v %v", loaded, err)
+	}
+	if v, _ := late(); v != 2 || strings.Join(loaded, ",") != "early,late" {
+		t.Fatalf("first use: %v", loaded)
+	}
+	if v, _ := early(); v != 1 || len(loaded) != 2 {
+		t.Fatalf("loaded twice: %v", loaded)
+	}
+	failing := NewUnits(Config{})
+	Unit(failing, "broken", func() (int, error) { return 0, errors.New("damaged") })
+	if err := failing.Start(); err == nil || !strings.Contains(err.Error(), "unit broken: damaged") {
+		t.Fatalf("a failing unit: %v", err)
 	}
 }

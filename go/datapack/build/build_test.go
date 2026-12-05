@@ -206,3 +206,100 @@ func TestSnapshot(t *testing.T) {
 		t.Fatalf("snapshot %+v, err %v", p, err)
 	}
 }
+
+func splitRecipe(offered map[string]string) map[string]Recipe {
+	words := recipe(offered)["words"]
+	return map[string]Recipe{"words": {
+		Sources: words.Sources,
+		Units:   []string{"lang-en", "country-DE", "common"},
+		Unit: func(unit string) Package {
+			p := Package{License: "CC0-1.0", Attribution: "Words by the test", Build: words.Build}
+			switch unit {
+			case "lang-en":
+				p.Files = []string{"en.txt"}
+			case "country-DE":
+				p.License, p.Files = "MIT", []string{"de.txt"}
+			}
+			return p
+		},
+	}}
+}
+
+func TestSplitTableBuildListRelease(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(r.URL.Path[1:])) }))
+	defer srv.Close()
+	r := splitRecipe(map[string]string{"en.txt": srv.URL + "/hello", "de.txt": srv.URL + "/hallo"})
+	tmp := t.TempDir()
+	src, out, yaml := filepath.Join(tmp, "sources"), filepath.Join(tmp, "out"), filepath.Join(tmp, "gear.yaml")
+	var stdout bytes.Buffer
+	for _, args := range [][]string{{"fetch", "words", src}, {"build", "words", src, out}} {
+		if err := Run(nil, r, args, &stdout); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := strings.Count(stdout.String(), "\n"); n != 3 {
+		t.Fatalf("built %d packages: %s", n, stdout.String())
+	}
+	words := func(name string) (*datapack.Pack, []string) {
+		b, err := os.ReadFile(filepath.Join(out, name+".gpk"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := datapack.Parse(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ws []string
+		for i := range p.Rows() {
+			ws = append(ws, p.Value(i, "word"))
+		}
+		return p, ws
+	}
+	if p, ws := words("words-lang-en"); fmt.Sprint(ws) != "[hello]" || len(p.Meta.Sources) != 1 || p.Meta.Name != "words-lang-en" {
+		t.Errorf("lang-en: %v %+v", ws, p.Meta)
+	}
+	if p, ws := words("words-country-DE"); fmt.Sprint(ws) != "[hallo]" || p.Meta.License != "MIT" {
+		t.Errorf("country-DE: %v %+v", ws, p.Meta)
+	}
+	if _, ws := words("words-common"); len(ws) != 2 {
+		t.Errorf("common: %v", ws)
+	}
+	before := "name: x\ndata:\n  - name: other\n    format: 1\n    version: \"1\"\n    release: r\n    size: 1\n    sha256: s\n    license: MIT\n    attribution: \"\"\n" +
+		"  - name: words-lang-fr\n    format: 1\n    version: \"1\"\n    release: r\n    size: 1\n    sha256: s\n    license: MIT\n    attribution: \"\"\nprovided: []\n"
+	if err := os.WriteFile(yaml, []byte(before), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(nil, r, []string{"release", "words", out}, &stdout); err == nil {
+		t.Fatal("release before the manifest lists the packages")
+	}
+	if err := Run(nil, r, []string{"list", "words", out, "https://github.com/o/g", yaml}, &stdout); err != nil {
+		t.Fatal(err)
+	}
+	m, _ := os.ReadFile(yaml)
+	if !strings.HasPrefix(string(m), "name: x\ndata:\n  - name: other\n") || strings.Contains(string(m), "words-lang-fr") || !strings.HasSuffix(string(m), "provided: []\n") ||
+		!strings.Contains(string(m), "release: https://github.com/o/g/releases/download/data/words/") {
+		t.Fatalf("listed manifest:\n%s", m)
+	}
+	stdout.Reset()
+	if err := Run(m, r, []string{"release", "words", out}, &stdout); err != nil {
+		t.Fatal(err)
+	}
+	notes := stdout.String()
+	if strings.Count(notes, "- de.txt") != 1 || strings.Count(notes, "- en.txt") != 1 || !strings.Contains(notes, "words-common, words-lang-en:") {
+		t.Errorf("notes:\n%s", notes)
+	}
+	if err := os.Remove(filepath.Join(out, "words-common.gpk")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(m, r, []string{"release", "words", out}, &stdout); err == nil {
+		t.Error("release with a listed package missing")
+	}
+	bad := splitRecipe(nil)
+	w := bad["words"]
+	w.License = "MIT"
+	bad["words"] = w
+	if err := Run(nil, bad, []string{"build", "words", src, out}, &stdout); err == nil {
+		t.Error("a split recipe with a table-wide license")
+	}
+}
