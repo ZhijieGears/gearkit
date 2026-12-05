@@ -141,9 +141,11 @@ func listFile(name string, f File, dir, repository, manifestFile string) error {
 		return err
 	}
 	d := f.published(name, strings.TrimSuffix(repository, "/")+"/releases/download/data/"+name+"/"+f.Version+"/"+f.Name, b)
-	block := []string{"  - name: " + d.Name, "    file: " + d.File, "    version: " + strconv.Quote(d.Version),
+	block := []string{
+		"  - name: " + d.Name, "    file: " + d.File, "    version: " + strconv.Quote(d.Version),
 		"    release: " + d.Release, "    size: " + strconv.FormatInt(d.Size, 10), "    sha256: " + d.SHA256,
-		"    license: " + d.License, "    attribution: " + strconv.Quote(d.Attribution)}
+		"    license: " + d.License, "    attribution: " + strconv.Quote(d.Attribution),
+	}
 	mroot, err := os.OpenRoot(filepath.Dir(manifestFile))
 	if err != nil {
 		return err

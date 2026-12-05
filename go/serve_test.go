@@ -2,22 +2,22 @@ package gearkit
 
 import (
 	"bytes"
-	"net/http/httptest"
-	"slices"
-
 	"context"
 	"errors"
-	"github.com/ZhijieGears/gearkit/go/datapack"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
+
+	"github.com/ZhijieGears/gearkit/go/datapack"
 )
 
 func testGear() Gear {
