@@ -3,6 +3,7 @@ package datapack
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,15 +13,25 @@ import (
 	"github.com/go-faster/yaml"
 )
 
+// Published is a data package, or with File a raw file released the same way (launchpad docs/platform/gears.md
+// section 3.3): installed as File, not <name>.gpk, and without a format.
 type Published struct {
 	Name        string `yaml:"name"`
-	Format      int    `yaml:"format"`
+	File        string `yaml:"file,omitempty"`
+	Format      int    `yaml:"format,omitempty"`
 	Version     string `yaml:"version"`
 	Release     string `yaml:"release"`
 	Size        int64  `yaml:"size"`
 	SHA256      string `yaml:"sha256"`
 	License     string `yaml:"license"`
 	Attribution string `yaml:"attribution"`
+}
+
+func (d Published) FileName() string {
+	if d.File != "" {
+		return d.File
+	}
+	return d.Name + ".gpk"
 }
 
 type Provided struct {
@@ -41,7 +52,10 @@ func ParseManifest(b []byte) (Manifest, error) {
 		return m, fmt.Errorf("manifest: %w", err)
 	}
 	for _, d := range m.Data {
-		if d.Format != Format {
+		switch {
+		case d.File != "" && (d.Format != 0 || d.File != filepath.Base(d.File) || strings.HasSuffix(d.File, ".gpk") || strings.HasPrefix(d.File, ".")):
+			return m, fmt.Errorf("manifest: data file %s: file must be a plain file name, not .gpk, and has no format", d.Name)
+		case d.File == "" && d.Format != Format:
 			return m, fmt.Errorf("manifest: data package %s has format %d, gearkit reads %d", d.Name, d.Format, Format)
 		}
 	}
@@ -58,18 +72,21 @@ var (
 	ErrUnknown = errors.New("no such data package")
 )
 
-// Set is the packages a Gear reads: each listed package is a unit that opens once, at Load or, for the
-// packages lazy reports, on its first Get (launchpad docs/platform/performance.md section 2).
+// Set is the packages and raw files a Gear reads: each listed one is a unit that opens once, at Load or, for
+// those lazy reports, on first use (launchpad docs/platform/performance.md section 2).
 type Set struct {
 	dir   string
 	mu    sync.Mutex
-	packs map[string]*unit
+	units map[string]*unit
 }
 
 type unit struct {
+	file      string
+	raw       bool
 	installed bool
 	once      sync.Once
 	pack      *Pack
+	data      *Raw
 	err       error
 }
 
@@ -78,33 +95,31 @@ func Load(dir string, manifest []byte, lazy func(name string) bool) (*Set, error
 	if err != nil {
 		return nil, err
 	}
-	s := &Set{dir: dir, packs: map[string]*unit{}}
-	var names []string
+	s := &Set{dir: dir, units: map[string]*unit{}}
 	for _, d := range m.Data {
-		names = append(names, d.Name)
+		s.units[d.Name] = &unit{file: d.FileName(), raw: d.File != ""}
 	}
 	for _, p := range m.Provided {
-		names = append(names, p.Name)
+		s.units[p.Name] = &unit{file: p.Name + ".gpk"}
 	}
+	names := slices.Sorted(maps.Keys(s.units))
 	for _, n := range names {
-		u := &unit{}
-		s.packs[n] = u
+		u := s.units[n]
 		if dir == "" {
 			continue
 		}
-		switch _, err := os.Stat(filepath.Join(dir, n+".gpk")); {
+		switch _, err := os.Stat(filepath.Join(dir, u.file)); {
 		case err == nil:
 			u.installed = true
 		case !errors.Is(err, os.ErrNotExist):
-			return nil, fmt.Errorf("data package %s: %w", n, err)
+			return nil, fmt.Errorf("data %s: %w", n, err)
 		}
 	}
-	slices.Sort(names)
 	for _, n := range names {
-		if !s.packs[n].installed || lazy != nil && lazy(n) {
+		if !s.units[n].installed || lazy != nil && lazy(n) {
 			continue
 		}
-		if _, err := s.Get(n); err != nil {
+		if err := s.Open(n); err != nil {
 			_ = s.Close()
 			return nil, err
 		}
@@ -116,17 +131,21 @@ func (s *Set) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var errs []error
-	for _, u := range s.packs {
+	for _, u := range s.units {
 		if u.pack != nil {
 			errs = append(errs, u.pack.Close())
 			u.pack = nil
+		}
+		if u.data != nil {
+			errs = append(errs, u.data.Close())
+			u.data = nil
 		}
 	}
 	return errors.Join(errs...)
 }
 
-func (s *Set) Get(name string) (*Pack, error) {
-	u, ok := s.packs[name]
+func (s *Set) unit(name string) (*unit, error) {
+	u, ok := s.units[name]
 	switch {
 	case !ok:
 		return nil, fmt.Errorf("%w: %s", ErrUnknown, name)
@@ -134,25 +153,63 @@ func (s *Set) Get(name string) (*Pack, error) {
 		return nil, fmt.Errorf("%w: %s", ErrMissing, name)
 	}
 	u.once.Do(func() {
-		p, err := Open(s.dir, name+".gpk")
+		if u.raw {
+			r, err := OpenRaw(s.dir, u.file)
+			if err != nil {
+				u.err = fmt.Errorf("data file %s: %w", name, err)
+				return
+			}
+			s.mu.Lock()
+			u.data = r
+			s.mu.Unlock()
+			return
+		}
+		p, err := Open(s.dir, u.file)
 		switch {
 		case err != nil:
 			u.err = fmt.Errorf("data package %s: %w", name, err)
 		case p.Meta.Name != name:
 			_ = p.Close()
-			u.err = fmt.Errorf("data package %s.gpk holds %s", name, p.Meta.Name)
+			u.err = fmt.Errorf("data package %s holds %s", u.file, p.Meta.Name)
 		default:
 			s.mu.Lock()
 			u.pack = p
 			s.mu.Unlock()
 		}
 	})
-	return u.pack, u.err
+	return u, u.err
+}
+
+func (s *Set) Open(name string) error {
+	_, err := s.unit(name)
+	return err
+}
+
+func (s *Set) Get(name string) (*Pack, error) {
+	u, err := s.unit(name)
+	if err != nil {
+		return nil, err
+	}
+	if u.raw {
+		return nil, fmt.Errorf("data %s is a raw file: read it with File", name)
+	}
+	return u.pack, nil
+}
+
+func (s *Set) File(name string) ([]byte, error) {
+	u, err := s.unit(name)
+	if err != nil {
+		return nil, err
+	}
+	if !u.raw {
+		return nil, fmt.Errorf("data %s is a package: read it with Get", name)
+	}
+	return u.data.Bytes(), nil
 }
 
 func (s *Set) Installed(prefix string) []string {
 	var out []string
-	for n, u := range s.packs {
+	for n, u := range s.units {
 		if u.installed && strings.HasPrefix(n, prefix) {
 			out = append(out, n)
 		}
@@ -172,7 +229,7 @@ func Install(dir string, manifest []byte) error {
 	}
 	defer func() { _ = root.Close() }()
 	for _, d := range m.Data {
-		name := d.Name + ".gpk"
+		name := d.FileName()
 		if b, err := root.ReadFile(name); err == nil && hash(b) == d.SHA256 {
 			continue
 		}

@@ -274,3 +274,14 @@ func TestUnitNames(t *testing.T) {
 		}
 	}
 }
+
+func TestManifestRawFiles(t *testing.T) {
+	if _, err := ParseManifest([]byte("data:\n  - {name: zx, file: zx.wasm}\n")); err != nil {
+		t.Errorf("a raw file: %v", err)
+	}
+	for _, entry := range []string{"{name: zx, file: zx.wasm, format: 1}", "{name: zx, file: a/zx.wasm}", "{name: zx, file: zx.gpk}", "{name: zx, file: .zx}", "{name: zx}"} {
+		if _, err := ParseManifest([]byte("data:\n  - " + entry + "\n")); err == nil {
+			t.Errorf("%s accepted", entry)
+		}
+	}
+}

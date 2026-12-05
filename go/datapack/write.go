@@ -72,7 +72,8 @@ func Build(meta Meta, rows []Row) ([]byte, error) {
 			if _, ok := encoded[c]; ok {
 				return nil, fmt.Errorf("column %q is in two range indexes", c)
 			}
-			encoded[c] = encodings[rg.Encoding].encode
+			enc, _ := encodingOf(rg.Encoding)
+			encoded[c] = enc.encode
 		}
 	}
 	w := &writer{}
@@ -181,7 +182,7 @@ type entry struct {
 }
 
 func segments(name string, rg Range, cols map[string]bool, rows []Row) ([]entry, error) {
-	e, ok := encodings[rg.Encoding]
+	e, ok := encodingOf(rg.Encoding)
 	encode := e.encode
 	if !ok {
 		return nil, fmt.Errorf("range index %q: unknown key encoding %q", name, rg.Encoding)

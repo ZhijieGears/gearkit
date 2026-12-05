@@ -172,7 +172,7 @@ func Parse(b []byte) (*Pack, error) {
 			return nil, errCorrupt
 		}
 		if isRange {
-			e, ok := encodings[rg.Encoding]
+			e, ok := encodingOf(rg.Encoding)
 			start, okS := p.columns[rg.Start]
 			end, okE := p.columns[rg.End]
 			if !ok || !okS || !okE {
@@ -238,7 +238,8 @@ func (p *Pack) Find(name, key string, buf []int) []int {
 		}
 		return buf
 	}
-	k, ok := encodings[ix.enc].encode(key)
+	enc, _ := encodingOf(ix.enc)
+	k, ok := enc.encode(key)
 	if !ok {
 		return buf
 	}

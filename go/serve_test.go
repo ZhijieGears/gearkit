@@ -2,8 +2,12 @@ package gearkit
 
 import (
 	"bytes"
+	"net/http/httptest"
+	"slices"
+
 	"context"
 	"errors"
+	"github.com/ZhijieGears/gearkit/go/datapack"
 	"io"
 	"log/slog"
 	"net"
@@ -196,6 +200,7 @@ func TestMainArguments(t *testing.T) {
 func TestMainOpensTheDataDirectory(t *testing.T) {
 	g := testGear()
 	g.Handler = nil
+	g.Manifest = []byte("name: demo\ndata:\n  - {name: tz, format: 1, version: '1', release: https://x/tz.gpk, size: 1, sha256: ab}\n")
 	got, lazy := "", []string(nil)
 	g.Open = func(dir string, c Config) (http.Handler, error) {
 		got, lazy = dir, c.Lazy
@@ -224,6 +229,112 @@ func TestMainOpensTheDataDirectory(t *testing.T) {
 			t.Errorf("config %s: %d %v %q", body, c, lazy, out.String())
 		}
 	}
+}
+
+func TestMainGivesTheConfigWithoutData(t *testing.T) {
+	g := testGear()
+	g.Handler = nil
+	got, lazy := "unset", []string(nil)
+	g.Open = func(dir string, c Config) (http.Handler, error) {
+		got, lazy = dir, c.Lazy
+		return nil, errors.New("opened")
+	}
+	config := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(config, []byte(`{"lazy":["qr"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	if code := Main(g, []string{"serve", "--port", "1", "--config", config}, &out, &errOut); code != 1 || got != "" || len(lazy) != 1 {
+		t.Fatalf("a Gear without data: %d %q %v %q", code, got, lazy, errOut.String())
+	}
+	if code := Main(testGear(), []string{"serve", "--port", "1", "--config", config}, &out, &errOut); code != 2 || !strings.Contains(errOut.String(), "takes no config") {
+		t.Fatalf("a Handler Gear given a config: %d %q", code, errOut.String())
+	}
+}
+
+func TestHealthReportsChangedDataFiles(t *testing.T) {
+	dir := t.TempDir()
+	for name, body := range map[string]string{"tz.gpk": "12345", "zx.wasm": "abc"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifest := []byte("data:\n  - {name: tz, format: 1}\n  - {name: zx, file: zx.wasm}\n  - {name: other, format: 1}\n")
+	installed, err := datapack.Snapshot(dir, manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := testGear()
+	s := httptest.NewServer(mux(g, false, installed.Check, slog.New(slog.NewJSONHandler(io.Discard, nil))))
+	defer s.Close()
+	health := func() (int, string) {
+		resp, err := http.Get(s.URL + "/healthz")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, strings.TrimSpace(string(b))
+	}
+	if code, body := health(); code != 200 || body != `{"status":"ok"}` {
+		t.Fatalf("installed as at start: %d %s", code, body)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tz.gpk"), []byte("1234"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "zx.wasm")); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := health(); code != 503 || body != `{"status":"failing","problems":["tz.gpk: 4 bytes, 5 when the Gear started","zx.wasm: missing"]}` {
+		t.Fatalf("changed and deleted: %d %s", code, body)
+	}
+}
+
+func TestUnits(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "zx.wasm"), []byte("wasm"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manifest := []byte("data:\n  - {name: zx, file: zx.wasm}\n  - {name: absent, file: absent.wasm}\n")
+	for mode, c := range LoadModes() {
+		u := NewUnits(c)
+		s, err := u.Data(dir, manifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		built := 0
+		Unit(u, "index", func() (int, error) { built++; return 1, nil })
+		if err := u.Start(); err != nil {
+			t.Fatal(err)
+		}
+		if got := u.Names(); !slices.Equal(got, []string{"index", "zx"}) {
+			t.Errorf("%s: names %v", mode, got)
+		}
+		if err := u.Load("index"); err != nil || built != 1 {
+			t.Errorf("%s: load index: %v, built %d", mode, err, built)
+		}
+		if err := u.Load("zx"); err != nil {
+			t.Errorf("%s: load zx: %v", mode, err)
+		}
+		if b, err := s.File("zx"); err != nil || string(b) != "wasm" {
+			t.Errorf("%s: file zx: %q %v", mode, b, err)
+		}
+		if _, err := s.File("absent"); !errors.Is(err, datapack.ErrMissing) {
+			t.Errorf("%s: absent file: %v", mode, err)
+		}
+		if err := u.Load("absent"); err == nil {
+			t.Errorf("%s: a unit not installed loaded", mode)
+		}
+		_ = s.Close()
+	}
+	defer func() {
+		if recover() == nil {
+			t.Error("a unit registered twice")
+		}
+	}()
+	u := NewUnits(Config{})
+	Unit(u, "a", func() (int, error) { return 1, nil })
+	Unit(u, "a", func() (int, error) { return 1, nil })
 }
 
 func TestConfig(t *testing.T) {

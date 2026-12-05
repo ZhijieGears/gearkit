@@ -3,6 +3,7 @@
 //	fetch <table> <sources dir>                       download the sources the recipe offers today and record them in sources.json
 //	build <table> <sources dir> <out dir>             build the table's packages from the recorded sources only: <table>.gpk, or one
 //	                                                  package per unit of a split table (a provided table takes its columns and keys from the manifest)
+//	build <name> <out dir>                            build a raw file (Recipe.File) from its pinned inputs and check its sha256
 //	csv <table> <file.csv> <out dir>                  build a provided table from the project's CSV
 //	release <table> <file.gpk | dir>                  check that the manifest lists the package (or every package of the table in dir), print the release notes
 //	list <table> <dir> <repository url> <gear.yaml>   write the data entries of the table's packages in dir into gear.yaml
@@ -52,6 +53,27 @@ type Recipe struct {
 	// by Unit instead of License, Attribution and Build.
 	Units []string
 	Unit  func(unit string) Package
+	// File builds a raw file released like a package instead of a table (launchpad docs/platform/gears.md
+	// section 3.3); the other fields stay empty.
+	File *File
+}
+
+// File is a raw file such as a library compiled to WebAssembly: built from inputs pinned by sha256 (sources and
+// toolchain), it must come out with SHA256 on every build.
+type File struct {
+	// Name is the released file, e.g. zxing.wasm; Version the upstream version, the tag is data/<table>/<Version>.
+	Name, Version        string
+	License, Attribution string
+	Inputs               []Input
+	// Build gets the downloaded inputs of this platform by name and writes the file to out.
+	Build  func(inputs map[string]string, out string) error
+	SHA256 string
+}
+
+// Input is downloaded from URL and checked against SHA256; Platform (GOOS/GOARCH) limits it to one platform,
+// as a toolchain's release archive is.
+type Input struct {
+	Name, URL, SHA256, Platform string
 }
 
 // Package is the package of one unit of a split table. Files are the recorded files it is built from and
@@ -93,7 +115,7 @@ func Main(manifest []byte, recipes map[string]Recipe) {
 }
 
 func Run(manifest []byte, recipes map[string]Recipe, args []string, stdout io.Writer) error {
-	usage := fmt.Errorf("usage: fetch <table> <sources dir> | build <table> <sources dir> <out dir> | csv <table> <file.csv> <out dir> | release <table> <file.gpk | dir> | list <table> <dir> <repository url> <gear.yaml>")
+	usage := fmt.Errorf("usage: fetch <table> <sources dir> | build <table> <sources dir> <out dir> | build <name> <out dir> | csv <table> <file.csv> <out dir> | release <table> <file.gpk | dir> | list <table> <dir> <repository url> <gear.yaml>")
 	if len(args) < 3 {
 		return usage
 	}
@@ -104,21 +126,25 @@ func Run(manifest []byte, recipes map[string]Recipe, args []string, stdout io.Wr
 		}
 		return fromCSV(manifest, table, args[2], args[3], stdout)
 	}
-	if cmd == "release" {
-		if len(args) != 3 {
-			return usage
-		}
-		return release(manifest, table, args[2], stdout)
-	}
-	if cmd == "list" {
-		if len(args) != 5 {
-			return usage
-		}
-		return list(table, args[2], args[3], args[4])
-	}
 	r, ok := recipes[table]
-	if !ok {
+	file := ok && r.File != nil
+	switch {
+	case cmd == "release" && len(args) == 3 && file:
+		return releaseFile(manifest, table, *r.File, args[2], stdout)
+	case cmd == "release" && len(args) == 3:
+		return release(manifest, table, args[2], stdout)
+	case cmd == "list" && len(args) == 5 && file:
+		return listFile(table, *r.File, args[2], args[3], args[4])
+	case cmd == "list" && len(args) == 5:
+		return list(table, args[2], args[3], args[4])
+	case cmd == "release" || cmd == "list":
+		return usage
+	case !ok:
 		return fmt.Errorf("no recipe for table %q", table)
+	case file && cmd == "build" && len(args) == 3:
+		return buildFile(table, *r.File, args[2], stdout)
+	case file:
+		return fmt.Errorf("%s is a raw file pinned by its recipe: build <name> <out dir> downloads its inputs and builds it", table)
 	}
 	switch {
 	case cmd == "fetch" && len(args) == 3:

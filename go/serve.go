@@ -2,6 +2,7 @@ package gearkit
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -31,11 +32,25 @@ type Gear struct {
 	UI       fs.FS
 }
 
-func Mux(g Gear, withUI bool, log *slog.Logger) http.Handler {
+func Mux(g Gear, withUI bool, log *slog.Logger) http.Handler { return mux(g, withUI, nil, log) }
+
+func mux(g Gear, withUI bool, health func() []string, log *slog.Logger) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"status":"ok"}`)
+		var problems []string
+		if health != nil {
+			problems = health()
+		}
+		if len(problems) == 0 {
+			_, _ = io.WriteString(w, `{"status":"ok"}`)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(struct {
+			Status   string   `json:"status"`
+			Problems []string `json:"problems"`
+		}{"failing", problems})
 	})
 	mux.HandleFunc("GET /manifest", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/yaml")
@@ -150,16 +165,28 @@ func Main(g Gear, args []string, stdout, stderr io.Writer) int {
 	ui := fl.Bool("ui", false, "serve the standalone UI under /ui/")
 	data := fl.String("data", "", "directory of the data packages, <name>.gpk")
 	fetch := fl.Bool("fetch", false, "download the tested version of every published data package the directory lacks")
-	configFile := fl.String("config", "", "the Gear's config, a JSON object (lazy: units loaded on first use)")
+	configFile := fl.String("config", "", "the Gear's config, a JSON object (lazy: units loaded on first use); passed to Open")
 	if err := fl.Parse(args[1:]); err != nil {
 		return 2
 	}
-	if (g.Open == nil) != (*data == "") {
-		if g.Open == nil {
-			_, _ = fmt.Fprintf(stderr, "gear %s reads no data packages\n", g.Name)
-		} else {
-			_, _ = fmt.Fprintf(stderr, "gear %s needs --data DIR\n", g.Name)
-		}
+	m, err := datapack.ParseManifest(g.Manifest)
+	if err != nil {
+		log.Error("manifest", "err", err)
+		return 1
+	}
+	needsData := len(m.Data)+len(m.Provided) > 0
+	switch {
+	case (g.Open == nil) == (g.Handler == nil):
+		_, _ = fmt.Fprintf(stderr, "gear %s must give exactly one of Open and Handler\n", g.Name)
+		return 2
+	case needsData && *data == "":
+		_, _ = fmt.Fprintf(stderr, "gear %s needs --data DIR\n", g.Name)
+		return 2
+	case !needsData && *data != "":
+		_, _ = fmt.Fprintf(stderr, "gear %s reads no data packages\n", g.Name)
+		return 2
+	case g.Open == nil && *configFile != "":
+		_, _ = fmt.Fprintf(stderr, "gear %s takes no config\n", g.Name)
 		return 2
 	}
 	if *fetch && *data == "" {
@@ -185,16 +212,25 @@ func Main(g Gear, args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 	}
-	if g.Open != nil {
+	var health func() []string
+	if *data != "" {
 		if *fetch {
 			if err := datapack.Install(*data, g.Manifest); err != nil {
 				log.Error("fetch data packages", "err", err)
 				return 1
 			}
 		}
+		installed, err := datapack.Snapshot(*data, g.Manifest)
+		if err != nil {
+			log.Error("data packages", "err", err)
+			return 1
+		}
+		health = installed.Check
+	}
+	if g.Open != nil {
 		h, err := g.Open(*data, config)
 		if err != nil {
-			log.Error("open data packages", "err", err)
+			log.Error("open", "err", err)
 			return 1
 		}
 		g.Handler = h
@@ -207,7 +243,7 @@ func Main(g Gear, args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	log.Info("serving", "addr", ln.Addr().String(), "ui", *ui)
-	if err := Serve(ctx, Mux(g, *ui, log), ln, 10*time.Second); err != nil {
+	if err := Serve(ctx, mux(g, *ui, health, log), ln, 10*time.Second); err != nil {
 		log.Error("serve", "err", err)
 		return 1
 	}

@@ -3,11 +3,14 @@ package gearkit
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"path"
 	"slices"
 	"sync"
+
+	"github.com/ZhijieGears/gearkit/go/datapack"
 )
 
 // Config is a Gear's configuration: a JSON object in the shape of the manifest's config schema. Every Gear
@@ -57,19 +60,36 @@ func LoadModes() map[string]Config {
 	return map[string]Config{"eager": {}, "lazy": {Lazy: []string{"*"}}}
 }
 
-// Units are the load units of launchpad docs/platform/performance.md section 2 that a Gear builds from code
-// or data: each loads once, at Start unless the config makes it lazy, else on its first call.
+// Units are the load units of launchpad docs/platform/performance.md section 2: the data packages and files
+// (Data) and what a Gear builds from code or data (Unit). Each loads once, at start-up unless the config makes
+// it lazy, else on its first use. A Unit named like a package builds that package's derived index.
 type Units struct {
 	config  Config
 	loaders map[string]func() error
+	data    *datapack.Set
 }
 
 func NewUnits(c Config) *Units { return &Units{config: c, loaders: map[string]func() error{}} }
 
 func Unit[T any](u *Units, name string, load func() (T, error)) func() (T, error) {
+	if _, ok := u.loaders[name]; ok {
+		panic(fmt.Sprintf("gearkit: unit %s registered twice", name))
+	}
 	once := sync.OnceValues(load)
 	u.loaders[name] = func() error { _, err := once(); return err }
 	return once
+}
+
+func (u *Units) Data(dir string, manifest []byte) (*datapack.Set, error) {
+	if u.data != nil {
+		return nil, errors.New("gearkit: Units.Data called twice")
+	}
+	s, err := datapack.Load(dir, manifest, u.config.IsLazy)
+	if err != nil {
+		return nil, err
+	}
+	u.data = s
+	return s, nil
 }
 
 func (u *Units) Start() error {
@@ -82,4 +102,23 @@ func (u *Units) Start() error {
 		}
 	}
 	return nil
+}
+
+func (u *Units) Names() []string {
+	names := slices.Collect(maps.Keys(u.loaders))
+	if u.data != nil {
+		names = append(names, u.data.Installed("")...)
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+func (u *Units) Load(name string) error {
+	if load, ok := u.loaders[name]; ok {
+		return load()
+	}
+	if u.data != nil && slices.Contains(u.data.Installed(""), name) {
+		return u.data.Open(name)
+	}
+	return fmt.Errorf("no unit %s", name)
 }

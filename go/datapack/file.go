@@ -51,6 +51,36 @@ func Open(dir, name string) (*Pack, error) {
 	return p, nil
 }
 
+// Raw is a data file that is not a package (a library compiled to WebAssembly, a model; launchpad
+// docs/platform/gears.md section 3.3), mapped read-only like a package.
+type Raw struct {
+	mapped *mapping
+}
+
+func OpenRaw(dir, name string) (*Raw, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	f, err := root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	b, err := mapFile(f)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	r := &Raw{mapped: &mapping{b: b}}
+	runtime.AddCleanup(r, func(m *mapping) { _ = m.unmap() }, r.mapped)
+	return r, nil
+}
+
+func (r *Raw) Bytes() []byte { return r.mapped.b }
+
+func (r *Raw) Close() error { return r.mapped.unmap() }
+
 func (p *Pack) Close() error {
 	if p.mapped == nil {
 		return nil

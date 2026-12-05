@@ -26,9 +26,9 @@ func Fetch(url, sha string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	path := filepath.Join(dir, sha+".gpk")
+	path := filepath.Join(dir, sha)
 	if root, err := os.OpenRoot(dir); err == nil {
-		b, err := root.ReadFile(sha + ".gpk")
+		b, err := root.ReadFile(sha)
 		_ = root.Close()
 		if err == nil && hash(b) == sha {
 			return path, nil
@@ -70,7 +70,7 @@ func Store(b []byte) error {
 		return err
 	}
 	defer func() { _ = root.Close() }()
-	return WriteFile(root, hash(b)+".gpk", b)
+	return WriteFile(root, hash(b), b)
 }
 
 func hash(b []byte) string {
