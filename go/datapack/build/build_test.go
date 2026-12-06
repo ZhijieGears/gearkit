@@ -329,7 +329,7 @@ func TestSameDayVersion(t *testing.T) {
 			t.Errorf("%q: version %q, out %q, %v; want %s", c.given, p.Meta.Version, stdout.String(), err, c.want)
 		}
 	}
-	for _, bad := range []string{"2026.12.06.1", "2026.12.06.02", "2026.12.06/2", "2026.12.05.2", "2026.12.07", "2026-12-06"} {
+	for _, bad := range []string{"2026.12.06.1", "2026.12.06.0", "2026.12.06.02", "2026.12.06.", "2026.12.06.2x", "2026.12.06.+2", "2026.12.06..2", "2026.12.06/2", "2026.12.05.2", "2026.12.07", "2026-12-06"} {
 		var stdout bytes.Buffer
 		if err := Run(nil, r, []string{"build", "words", src, out, bad}, &stdout); err == nil || !strings.Contains(err.Error(), "2026.12.06.<n>") {
 			t.Errorf("%q: %v", bad, err)

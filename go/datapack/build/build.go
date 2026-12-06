@@ -31,7 +31,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -169,14 +168,27 @@ func optional(args []string, i int) string {
 	return ""
 }
 
-var sameDay = regexp.MustCompile(`^\.([2-9]|[1-9][0-9]+)$`)
+// sameDay reports whether suffix is ".<n>" with n a number from 2 written without leading zeros. It is a hand
+// parser because a package-level regexp allocates at init in every Gear that imports this package.
+func sameDay(suffix string) bool {
+	n, ok := strings.CutPrefix(suffix, ".")
+	if !ok || n == "" || n[0] == '0' || n == "1" {
+		return false
+	}
+	for _, r := range n {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
 
 func dataVersion(date, given string) (string, error) {
 	version := strings.ReplaceAll(date, "-", ".")
 	if given == "" || given == version {
 		return version, nil
 	}
-	if n, ok := strings.CutPrefix(given, version); ok && sameDay.MatchString(n) {
+	if n, ok := strings.CutPrefix(given, version); ok && sameDay(n) {
 		return given, nil
 	}
 	return "", fmt.Errorf("version %q: the sources give %s, or %s.<n> with n from 2 when %s is released and the sources changed the same day", given, version, version, version)
