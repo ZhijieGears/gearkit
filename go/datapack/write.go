@@ -43,6 +43,9 @@ func (w *writer) day(d int64) {
 }
 
 func Build(meta Meta, rows []Row) ([]byte, error) {
+	if err := checkUpdates(meta.Version, meta.Updates, meta.Covers); err != nil {
+		return nil, err
+	}
 	cols := map[string]bool{}
 	for _, c := range meta.Columns {
 		cols[c] = true

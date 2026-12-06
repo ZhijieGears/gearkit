@@ -14,7 +14,7 @@
 // A table's version is the latest retrieval date, 2026.12.06 (today's date for csv); when that version is released
 // and the sources change again the same day, the version is given as 2026.12.06.<n>, n from 2 (launchpad
 // docs/platform/gears.md section 3.3). Without a version, build takes the manifest's version of the table when it
-// is such a same-day version of the sources' date, so a rebuild gives the listed packages. It is distinct from the tag data/<table>/<version>/<n>, which adds packages
+// is such a same-day version of the sources' date, so a rebuild gives the listed packages. It is distinct from the tag data/<table>/<version>+<n>, which adds packages
 // built from the same sources to a released version.
 package build
 
@@ -52,6 +52,11 @@ type Recipe struct {
 	// section 3.3): the latest period of the source, every row without a period,
 	// lookups take no date.
 	Snapshot bool
+	// Updates is how often the source publishes, an ISO 8601 duration such as P1Y or P3M (launchpad
+	// docs/platform/gears.md section 3.3); empty when it publishes on no schedule. Packages and the manifest carry
+	// it, and a package is stale once that period has passed since its version date (datapack.Stale). Build may
+	// set Meta.Covers, the last date the source says its content is valid for.
+	Updates string
 	// Build reads the recorded files, sorted by file name.
 	Build func(sources *os.Root, recorded []datapack.Source) (datapack.Meta, []datapack.Row, error)
 	// Units splits a table whose content differs by country or language into one package per unit
@@ -351,6 +356,9 @@ func build(manifest []byte, table string, r Recipe, dir, out, given string, stdo
 		if err != nil {
 			return fmt.Errorf("%s: %w", p.name, err)
 		}
+		if meta.Updates != "" {
+			return fmt.Errorf("%s: the update period comes from the recipe's Updates, not Build", p.name)
+		}
 		for _, t := range m.Provided {
 			if t.Name != p.name {
 				continue
@@ -365,6 +373,7 @@ func build(manifest []byte, table string, r Recipe, dir, out, given string, stdo
 		meta.License = p.License
 		meta.Attribution = p.Attribution
 		meta.Snapshot = r.Snapshot
+		meta.Updates = r.Updates
 		meta.Sources = used
 		b, err := datapack.Build(meta, rows)
 		if err != nil {
@@ -467,7 +476,7 @@ func release(manifest []byte, table, path string, stdout io.Writer) error {
 		}
 		listed := datapack.Published{
 			Name: name, Format: datapack.Format, Version: p.Meta.Version, Release: d.Release, Size: int64(len(b)), SHA256: sum(b),
-			License: p.Meta.License, Attribution: p.Meta.Attribution,
+			License: p.Meta.License, Attribution: p.Meta.Attribution, Updates: p.Meta.Updates,
 		}
 		if d != listed {
 			return fmt.Errorf("the manifest lists %+v, the package is %+v: list the package the tests run with", d, listed)
@@ -545,6 +554,7 @@ func list(table, dir, repository, manifestFile string) error {
 			Name: name, Format: datapack.Format, Version: p.Meta.Version,
 			Release: strings.TrimSuffix(repository, "/") + "/releases/download/data/" + table + "/" + p.Meta.Version + "/" + name + ".gpk",
 			Size:    int64(len(b)), SHA256: sum(b), License: p.Meta.License, Attribution: p.Meta.Attribution,
+			Updates: p.Meta.Updates,
 		})
 	}
 	if len(listed) == 0 {
@@ -555,6 +565,9 @@ func list(table, dir, repository, manifestFile string) error {
 		block = append(block, "  - name: "+d.Name, "    format: "+strconv.Itoa(d.Format), "    version: "+strconv.Quote(d.Version),
 			"    release: "+d.Release, "    size: "+strconv.FormatInt(d.Size, 10), "    sha256: "+d.SHA256,
 			"    license: "+d.License, "    attribution: "+strconv.Quote(d.Attribution))
+		if d.Updates != "" {
+			block = append(block, "    updates: "+d.Updates)
+		}
 	}
 	mroot, err := os.OpenRoot(filepath.Dir(manifestFile))
 	if err != nil {

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"time"
 )
 
 // Installed are the data files and models when the Gear started. Check finds a file deleted or changed since
@@ -12,6 +14,7 @@ import (
 // (launchpad docs/platform/performance.md section 2).
 type Installed struct {
 	files []installedFile
+	dated []Published
 }
 
 type installedFile struct {
@@ -47,6 +50,9 @@ func SnapshotDirs(dataDir, modelDir string, manifest []byte) (*Installed, error)
 		case err == nil:
 			f.size = st.Size()
 			in.files = append(in.files, f)
+			if i := slices.IndexFunc(m.Data, func(d Published) bool { return d.FileName() == f.name && d.Updates != "" }); i >= 0 && f.dir == dataDir {
+				in.dated = append(in.dated, m.Data[i])
+			}
 		case !errors.Is(err, os.ErrNotExist):
 			return nil, fmt.Errorf("data %s: %w", f.name, err)
 		}
@@ -65,6 +71,16 @@ func (in *Installed) Check() []string {
 			out = append(out, fmt.Sprintf("%s: %v", f.name, err))
 		case st.Size() != f.size:
 			out = append(out, fmt.Sprintf("%s: %d bytes, %d when the Gear started", f.name, st.Size(), f.size))
+		}
+	}
+	return out
+}
+
+func (in *Installed) Stale(on time.Time) []string {
+	var out []string
+	for _, d := range in.dated {
+		if d.Stale(on) {
+			out = append(out, fmt.Sprintf("%s: version %s, the source publishes every %s", d.Name, d.Version, d.Updates))
 		}
 	}
 	return out

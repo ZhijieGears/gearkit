@@ -25,6 +25,7 @@ type Published struct {
 	SHA256      string `yaml:"sha256"`
 	License     string `yaml:"license"`
 	Attribution string `yaml:"attribution"`
+	Updates     string `yaml:"updates,omitempty"`
 }
 
 func (d Published) FileName() string {
@@ -47,6 +48,13 @@ type Manifest struct {
 	Data     []Published `yaml:"data"`
 	Provided []Provided  `yaml:"provided"`
 	Models   []Published `yaml:"models"`
+	Needs    []Need      `yaml:"needs"`
+}
+
+// Need is a Gear this one calls, with the major version of its contract (launchpad docs/platform/gears.md section 2.2).
+type Need struct {
+	Gear  string `yaml:"gear"`
+	Major int    `yaml:"major"`
 }
 
 func ParseManifest(b []byte) (Manifest, error) {
@@ -61,6 +69,9 @@ func ParseManifest(b []byte) (Manifest, error) {
 		case d.File == "" && d.Format != Format:
 			return m, fmt.Errorf("manifest: data package %s has format %d, gearkit reads %d", d.Name, d.Format, Format)
 		}
+		if err := checkUpdates(d.Version, d.Updates, ""); err != nil {
+			return m, fmt.Errorf("manifest: data %s: %w", d.Name, err)
+		}
 	}
 	for _, p := range m.Provided {
 		if p.Format != Format {
@@ -68,6 +79,9 @@ func ParseManifest(b []byte) (Manifest, error) {
 		}
 	}
 	for _, d := range m.Models {
+		if d.Updates != "" {
+			return m, fmt.Errorf("manifest: model %s has an upstream version, not a retrieval date: it takes no update period", d.Name)
+		}
 		if d.File == "" || d.Format != 0 || d.File != filepath.Base(d.File) || strings.HasPrefix(d.File, ".") {
 			return m, fmt.Errorf("manifest: model %s needs a plain file name and has no format", d.Name)
 		}

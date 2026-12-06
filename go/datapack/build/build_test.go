@@ -359,3 +359,53 @@ func TestSameDayVersion(t *testing.T) {
 		t.Errorf("csv with %s.2: %v", today, err)
 	}
 }
+
+func TestUpdatePeriodFromTheRecipeToPackagesAndManifest(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(r.URL.Path[1:])) }))
+	defer srv.Close()
+	r := splitRecipe(map[string]string{"en.txt": srv.URL + "/hello", "de.txt": srv.URL + "/hallo"})
+	w := r["words"]
+	w.Updates = "P1Y"
+	r["words"] = w
+	tmp := t.TempDir()
+	src, out, yaml := filepath.Join(tmp, "sources"), filepath.Join(tmp, "out"), filepath.Join(tmp, "gear.yaml")
+	var stdout bytes.Buffer
+	for _, args := range [][]string{{"fetch", "words", src}, {"build", "words", src, out}} {
+		if err := Run(nil, r, args, &stdout); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := datapack.Open(out, "words-common.gpk")
+	if err != nil || p.Meta.Updates != "P1Y" {
+		t.Fatalf("package %+v, err %v", p, err)
+	}
+	if err := os.WriteFile(yaml, []byte("data: []\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(nil, r, []string{"list", "words", out, "https://github.com/o/g", yaml}, &stdout); err != nil {
+		t.Fatal(err)
+	}
+	listed, _ := os.ReadFile(yaml)
+	if strings.Count(string(listed), "    updates: P1Y\n") != 3 {
+		t.Fatalf("listed manifest:\n%s", listed)
+	}
+	if err := Run(listed, r, []string{"release", "words", out}, &stdout); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run([]byte(strings.ReplaceAll(string(listed), "updates: P1Y", "updates: P2Y")), r, []string{"release", "words", out}, &stdout); err == nil {
+		t.Error("release with another update period in the manifest")
+	}
+	own := recipe(map[string]string{"en.txt": srv.URL + "/hello"})
+	b := own["words"]
+	inner := b.Build
+	b.Build = func(sources *os.Root, recorded []datapack.Source) (datapack.Meta, []datapack.Row, error) {
+		m, rows, err := inner(sources, recorded)
+		m.Updates = "P1M"
+		return m, rows, err
+	}
+	own["words"] = b
+	if err := Run(nil, own, []string{"build", "words", src, out}, &stdout); err == nil || !strings.Contains(err.Error(), "recipe's Updates") {
+		t.Errorf("Build giving its own update period: %v", err)
+	}
+}

@@ -15,13 +15,21 @@ import (
 
 // Config is a Gear's configuration: a JSON object in the shape of the manifest's config schema. Every Gear
 // reads lazy, the units that load on first use instead of at start-up (launchpad
-// docs/platform/performance.md section 2); the rest of the object is the Gear's own. Models is not in the object:
-// it is the directory of the manifest's models, set by serve --models and by launchpad to setup's
-// .gears/models/<Gear> (launchpad docs/platform/gears.md section 3.3).
+// docs/platform/performance.md section 2), and needs, the configs of the Gears it calls by name (Need); the rest
+// of the object is the Gear's own. Models and Needs are not in the object: Models is the directory of the
+// manifest's models, Needs where each Gear of the needs chain has its data and models, set by serve --models,
+// --need-data and --need-models and by launchpad to setup's .gears/models/<Gear> and .gears/data/<Gear>
+// (launchpad docs/platform/gears.md section 3.3).
 type Config struct {
-	Lazy   []string `json:"lazy,omitempty"`
-	Raw    json.RawMessage
-	Models string `json:"-"`
+	Lazy        []string `json:"lazy,omitempty"`
+	Raw         json.RawMessage
+	Models      string            `json:"-"`
+	Needs       map[string]Needed `json:"-"`
+	needConfigs map[string]json.RawMessage
+}
+
+type Needed struct {
+	Data, Models string
 }
 
 func ParseConfig(b []byte) (Config, error) {
@@ -30,7 +38,8 @@ func ParseConfig(b []byte) (Config, error) {
 		return c, nil
 	}
 	var common struct {
-		Lazy []string `json:"lazy"`
+		Lazy  []string                   `json:"lazy"`
+		Needs map[string]json.RawMessage `json:"needs"`
 	}
 	var object map[string]json.RawMessage
 	if err := json.Unmarshal(b, &object); err != nil {
@@ -44,8 +53,30 @@ func ParseConfig(b []byte) (Config, error) {
 			return c, fmt.Errorf("config: lazy pattern %q: %w", p, err)
 		}
 	}
-	c.Lazy, c.Raw = common.Lazy, slices.Clone(json.RawMessage(b))
+	for _, g := range slices.Sorted(maps.Keys(common.Needs)) {
+		n, err := ParseConfig(common.Needs[g])
+		if err != nil {
+			return c, fmt.Errorf("config of needed Gear %s: %w", g, err)
+		}
+		if n.needConfigs != nil {
+			return c, fmt.Errorf("config of needed Gear %s: the configs of the whole needs chain sit in the top config's needs", g)
+		}
+	}
+	c.Lazy, c.Raw, c.needConfigs = common.Lazy, slices.Clone(json.RawMessage(b)), common.Needs
 	return c, nil
+}
+
+func (c Config) Need(gear string) (string, Config, error) {
+	where, ok := c.Needs[gear]
+	if !ok {
+		return "", Config{}, fmt.Errorf("config: no directories for needed Gear %s (serve --need-data, launchpad .gears/data/%s)", gear, gear)
+	}
+	n, err := ParseConfig(c.needConfigs[gear])
+	if err != nil {
+		return "", Config{}, err
+	}
+	n.Models, n.Needs, n.needConfigs = where.Models, c.Needs, c.needConfigs
+	return where.Data, n, nil
 }
 
 func (c Config) IsLazy(unit string) bool {

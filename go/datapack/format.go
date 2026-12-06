@@ -47,15 +47,20 @@ type Source struct {
 }
 
 type Meta struct {
-	Name        string              `json:"name"`
-	Version     string              `json:"version"`
-	License     string              `json:"license"`
-	Attribution string              `json:"attribution,omitempty"`
-	Snapshot    bool                `json:"snapshot,omitempty"`
-	Sources     []Source            `json:"sources"`
-	Columns     []string            `json:"columns"`
-	Keys        map[string][]string `json:"keys"`
-	Ranges      map[string]Range    `json:"ranges,omitempty"`
+	Name        string `json:"name"`
+	Version     string `json:"version"`
+	License     string `json:"license"`
+	Attribution string `json:"attribution,omitempty"`
+	Snapshot    bool   `json:"snapshot,omitempty"`
+	// Updates is how often the source publishes, an ISO 8601 duration (Stale); empty when it does not publish
+	// on a schedule.
+	Updates string `json:"updates,omitempty"`
+	// Covers is the last date the source says its content is valid for, when it says so (2026-12-31).
+	Covers  string              `json:"covers,omitempty"`
+	Sources []Source            `json:"sources"`
+	Columns []string            `json:"columns"`
+	Keys    map[string][]string `json:"keys"`
+	Ranges  map[string]Range    `json:"ranges,omitempty"`
 }
 
 type Range struct {

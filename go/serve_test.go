@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -86,7 +87,7 @@ func TestServeRoutes(t *testing.T) {
 		}
 	}()
 
-	if code, body := get(t, c, "/healthz", nil); code != 200 || body != `{"status":"ok"}` {
+	if code, body := get(t, c, "/healthz", nil); code != 200 || body != "{\"status\":\"ok\"}\n" {
 		t.Fatalf("healthz: %d %q", code, body)
 	}
 	if code, body := get(t, c, "/manifest", nil); code != 200 || body != "name: demo\n" {
@@ -252,20 +253,26 @@ func TestMainGivesTheConfigWithoutData(t *testing.T) {
 	}
 }
 
-func TestHealthReportsChangedDataFiles(t *testing.T) {
-	dir := t.TempDir()
-	for name, body := range map[string]string{"tz.gpk": "12345", "zx.wasm": "abc"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+func TestHealthReportsChangedDataFilesAndStalePackages(t *testing.T) {
+	own, needed := t.TempDir(), t.TempDir()
+	for name, body := range map[string]string{own + "/tz.gpk": "12345", own + "/zx.wasm": "abc", needed + "/holidays.gpk": "1"} {
+		if err := os.WriteFile(name, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	manifest := []byte("data:\n  - {name: tz, format: 1}\n  - {name: zx, file: zx.wasm}\n  - {name: other, format: 1}\n")
-	installed, err := datapack.Snapshot(dir, manifest)
+	g := testGear()
+	g.Manifest = []byte("data:\n  - {name: tz, format: 1, version: \"2026.01.05\", updates: P1M}\n  - {name: zx, file: zx.wasm}\n  - {name: other, format: 1}\nneeds:\n  - {gear: calendar, major: 1}\n")
+	g.Needs = map[string][]byte{"calendar": []byte("data:\n  - {name: holidays, format: 1, version: \"2026.01.05\", updates: P1Y}\n")}
+	gears, err := placeChain(g, own, "", map[string]string{"calendar": needed}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	g := testGear()
-	s := httptest.NewServer(mux(g, false, installed.Check, slog.New(slog.NewJSONHandler(io.Discard, nil))))
+	day := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	check, err := watch(gears, false, func() time.Time { return day })
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := httptest.NewServer(mux(g, false, check, slog.New(slog.NewJSONHandler(io.Discard, nil))))
 	defer s.Close()
 	health := func() (int, string) {
 		resp, err := http.Get(s.URL + "/healthz")
@@ -276,17 +283,29 @@ func TestHealthReportsChangedDataFiles(t *testing.T) {
 		b, _ := io.ReadAll(resp.Body)
 		return resp.StatusCode, strings.TrimSpace(string(b))
 	}
-	if code, body := health(); code != 200 || body != `{"status":"ok"}` {
-		t.Fatalf("installed as at start: %d %s", code, body)
+	if code, body := health(); code != 200 || body != `{"status":"ok","stale":["tz: version 2026.01.05, the source publishes every P1M"]}` {
+		t.Fatalf("installed as at start, tz a month old: %d %s", code, body)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "tz.gpk"), []byte("1234"), 0o600); err != nil {
+	day = time.Date(2027, 1, 5, 0, 0, 0, 0, time.UTC)
+	if err := os.WriteFile(filepath.Join(own, "tz.gpk"), []byte("1234"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(filepath.Join(dir, "zx.wasm")); err != nil {
+	if err := os.Remove(filepath.Join(own, "zx.wasm")); err != nil {
 		t.Fatal(err)
 	}
-	if code, body := health(); code != 503 || body != `{"status":"failing","problems":["tz.gpk: 4 bytes, 5 when the Gear started","zx.wasm: missing"]}` {
+	if err := os.Remove(filepath.Join(needed, "holidays.gpk")); err != nil {
+		t.Fatal(err)
+	}
+	want := `{"status":"failing","problems":["tz.gpk: 4 bytes, 5 when the Gear started","zx.wasm: missing","calendar/holidays.gpk: missing"],` +
+		`"stale":["tz: version 2026.01.05, the source publishes every P1M","calendar/holidays: version 2026.01.05, the source publishes every P1Y"]}`
+	if code, body := health(); code != 503 || body != want {
 		t.Fatalf("changed and deleted: %d %s", code, body)
+	}
+	if check, err := watch(gears[:1], false, time.Now); err != nil || check == nil {
+		t.Fatalf("own data only: %v", err)
+	}
+	if check, err := watch([]placed{{name: "plain"}}, false, time.Now); err != nil || check != nil {
+		t.Fatalf("no directories: %v", err)
 	}
 }
 
@@ -414,5 +433,87 @@ func TestConfig(t *testing.T) {
 	Unit(failing, "broken", func() (int, error) { return 0, errors.New("damaged") })
 	if err := failing.Start(); err == nil || !strings.Contains(err.Error(), "unit broken: damaged") {
 		t.Fatalf("a failing unit: %v", err)
+	}
+}
+
+func TestMainPlacesTheNeedsChain(t *testing.T) {
+	g := testGear()
+	g.Handler = nil
+	g.Manifest = []byte("name: address\nneeds:\n  - {gear: identifier, major: 3}\n")
+	g.Needs = map[string][]byte{
+		"identifier": []byte("data:\n  - {name: phones, format: 1, version: '1', release: https://x/p.gpk, size: 1, sha256: ab}\nneeds:\n  - {gear: langid, major: 1}\n"),
+		"langid":     []byte("models:\n  - {name: m, file: m.onnx, version: '1', release: https://x/m.onnx, size: 1, sha256: ab}\nneeds:\n  - {gear: identifier, major: 3}\n"),
+	}
+	var got Config
+	g.Open = func(_ string, c Config) (http.Handler, error) {
+		got = c
+		return nil, errors.New("opened")
+	}
+	ids, models := t.TempDir(), t.TempDir()
+	config := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(config, []byte(`{"needs":{"identifier":{"lazy":["phones"]}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		args []string
+		code int
+		out  string
+	}{
+		{[]string{"--need-models", "langid=" + models}, 2, "gear identifier needs --need-data identifier=DIR"},
+		{[]string{"--need-data", "identifier=" + ids}, 2, "gear langid needs --need-models langid=DIR"},
+		{[]string{"--need-data", "identifier=" + ids, "--need-models", "langid=" + models, "--need-data", "langid=" + ids}, 2, "gear langid reads no data packages"},
+		{[]string{"--need-data", "identifier=" + ids, "--need-models", "langid=" + models, "--need-data", "other=" + ids}, 1, "other is not a Gear of the needs chain"},
+		{[]string{"--need-data", "identifier=" + ids, "--need-data", "identifier=" + ids}, 2, "identifier given twice"},
+		{[]string{"--need-data", "identifier"}, 2, "want GEAR=DIR"},
+	} {
+		var out, errOut bytes.Buffer
+		if code := Main(g, append([]string{"serve", "--port", "1"}, c.args...), &out, &errOut); code != c.code || !strings.Contains(out.String()+errOut.String(), c.out) {
+			t.Errorf("%v: %d %q %q", c.args, code, out.String(), errOut.String())
+		}
+	}
+	var out, errOut bytes.Buffer
+	args := []string{"serve", "--port", "1", "--config", config, "--need-data", "identifier=" + ids, "--need-models", "langid=" + models}
+	if code := Main(g, args, &out, &errOut); code != 1 || !strings.Contains(out.String(), "opened") {
+		t.Fatalf("the whole chain placed: %d %q %q", code, out.String(), errOut.String())
+	}
+	if want := map[string]Needed{"identifier": {Data: ids}, "langid": {Models: models}}; !maps.Equal(got.Needs, want) {
+		t.Fatalf("needs %v", got.Needs)
+	}
+	dir, id, err := got.Need("identifier")
+	if err != nil || dir != ids || !id.IsLazy("phones") || id.IsLazy("other") {
+		t.Fatalf("identifier: %q %+v %v", dir, id, err)
+	}
+	dir, lang, err := id.Need("langid")
+	if err != nil || dir != "" || lang.Models != models || string(lang.Raw) != "{}" {
+		t.Fatalf("langid through identifier: %q %+v %v", dir, lang, err)
+	}
+	if _, _, err := lang.Need("calendar"); err == nil || !strings.Contains(err.Error(), "--need-data") {
+		t.Fatalf("a Gear outside the chain: %v", err)
+	}
+	unlisted := g
+	unlisted.Needs = map[string][]byte{"identifier": g.Needs["identifier"]}
+	if code := Main(unlisted, args[:7], &out, &errOut); code != 1 || !strings.Contains(out.String(), "give its manifest in Gear.Needs") {
+		t.Fatalf("a chain Gear without its manifest: %d %q", code, out.String())
+	}
+	extra := g
+	extra.Needs = map[string][]byte{"identifier": g.Needs["identifier"], "langid": g.Needs["langid"], "calendar": nil}
+	if code := Main(extra, args, &out, &errOut); code != 1 || !strings.Contains(out.String(), "calendar, which no Gear of the chain needs") {
+		t.Fatalf("Gear.Needs beyond the chain: %d %q", code, out.String())
+	}
+}
+
+func TestConfigOfNeededGears(t *testing.T) {
+	for _, body := range []string{`{"needs":{"identifier":{"lazy":["["]}}}`, `{"needs":{"identifier":{"needs":{}}}}`, `{"needs":[1]}`} {
+		if _, err := ParseConfig([]byte(body)); err == nil {
+			t.Errorf("took %s", body)
+		}
+	}
+	c, err := ParseConfig([]byte(`{"own":1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Needs = map[string]Needed{"identifier": {Data: "/d"}}
+	if dir, n, err := c.Need("identifier"); err != nil || dir != "/d" || string(n.Raw) != "{}" || n.Lazy != nil {
+		t.Fatalf("a needed Gear without a config: %q %+v %v", dir, n, err)
 	}
 }

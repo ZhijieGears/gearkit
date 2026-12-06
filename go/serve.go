@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -27,30 +28,36 @@ type Gear struct {
 	Name     string
 	Version  string
 	Manifest []byte
-	Handler  http.Handler
-	Open     func(dataDir string, c Config) (http.Handler, error)
-	UI       fs.FS
+	// Needs are the manifests of every Gear of the needs chain (gear.yaml needs, launchpad docs/platform/gears.md
+	// section 2.2), by name: serve installs, checks and places their data and models like this Gear's.
+	Needs   map[string][]byte
+	Handler http.Handler
+	Open    func(dataDir string, c Config) (http.Handler, error)
+	UI      fs.FS
 }
 
 func Mux(g Gear, withUI bool, log *slog.Logger) http.Handler { return mux(g, withUI, nil, log) }
 
-func mux(g Gear, withUI bool, health func() []string, log *slog.Logger) http.Handler {
+type health func() (problems, stale []string)
+
+func mux(g Gear, withUI bool, check health, log *slog.Logger) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		var problems []string
-		if health != nil {
-			problems = health()
+		var problems, stale []string
+		if check != nil {
+			problems, stale = check()
 		}
-		if len(problems) == 0 {
-			_, _ = io.WriteString(w, `{"status":"ok"}`)
-			return
+		status := "ok"
+		if len(problems) > 0 {
+			status = "failing"
+			w.WriteHeader(http.StatusServiceUnavailable)
 		}
-		w.WriteHeader(http.StatusServiceUnavailable)
 		_ = json.NewEncoder(w).Encode(struct {
 			Status   string   `json:"status"`
-			Problems []string `json:"problems"`
-		}{"failing", problems})
+			Problems []string `json:"problems,omitempty"`
+			Stale    []string `json:"stale,omitempty"`
+		}{status, problems, stale})
 	})
 	mux.HandleFunc("GET /manifest", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/yaml")
@@ -146,7 +153,7 @@ func Main(g Gear, args []string, stdout, stderr io.Writer) int {
 	log := slog.New(slog.NewJSONHandler(stdout, nil)).With("gear", g.Name, "version", g.Version)
 	slog.SetDefault(log)
 	if len(args) == 0 {
-		_, _ = fmt.Fprintf(stderr, "usage: gear-%s serve [--socket PATH | --port N] [--ui] [--data DIR] [--models DIR] [--fetch] [--config FILE] | version\n", g.Name)
+		_, _ = fmt.Fprintf(stderr, "usage: gear-%s serve [--socket PATH | --port N] [--ui] [--data DIR] [--models DIR] [--need-data GEAR=DIR]... [--need-models GEAR=DIR]... [--fetch] [--config FILE] | version\n", g.Name)
 		return 2
 	}
 	switch args[0] {
@@ -165,39 +172,36 @@ func Main(g Gear, args []string, stdout, stderr io.Writer) int {
 	ui := fl.Bool("ui", false, "serve the standalone UI under /ui/")
 	data := fl.String("data", "", "directory of the data packages, <name>.gpk")
 	models := fl.String("models", "", "directory of the models the manifest lists")
+	needData, needModels := map[string]string{}, map[string]string{}
+	fl.Func("need-data", "GEAR=DIR: the data directory of a Gear of the needs chain (repeat for each)", gearDir(needData))
+	fl.Func("need-models", "GEAR=DIR: the models directory of a Gear of the needs chain (repeat for each)", gearDir(needModels))
 	fetch := fl.Bool("fetch", false, "download the tested version of every published data package, raw file and model the directories lack")
-	configFile := fl.String("config", "", "the Gear's config, a JSON object (lazy: units loaded on first use); passed to Open")
+	configFile := fl.String("config", "", "the Gear's config, a JSON object (lazy: units loaded on first use; needs: the configs of needed Gears); passed to Open")
 	if err := fl.Parse(args[1:]); err != nil {
 		return 2
 	}
-	m, err := datapack.ParseManifest(g.Manifest)
+	gears, err := placeChain(g, *data, *models, needData, needModels)
 	if err != nil {
 		log.Error("manifest", "err", err)
 		return 1
 	}
-	needsData, needsModels := len(m.Data)+len(m.Provided) > 0, len(m.Models) > 0
+	anyDir := false
+	for _, p := range gears {
+		if msg := p.check(); msg != "" {
+			_, _ = fmt.Fprintln(stderr, msg)
+			return 2
+		}
+		anyDir = anyDir || p.data != "" || p.models != ""
+	}
 	switch {
 	case (g.Open == nil) == (g.Handler == nil):
 		_, _ = fmt.Fprintf(stderr, "gear %s must give exactly one of Open and Handler\n", g.Name)
 		return 2
-	case needsData && *data == "":
-		_, _ = fmt.Fprintf(stderr, "gear %s needs --data DIR\n", g.Name)
-		return 2
-	case !needsData && *data != "":
-		_, _ = fmt.Fprintf(stderr, "gear %s reads no data packages\n", g.Name)
-		return 2
-	case needsModels && *models == "":
-		_, _ = fmt.Fprintf(stderr, "gear %s needs --models DIR\n", g.Name)
-		return 2
-	case !needsModels && *models != "":
-		_, _ = fmt.Fprintf(stderr, "gear %s lists no models\n", g.Name)
-		return 2
 	case g.Open == nil && *configFile != "":
 		_, _ = fmt.Fprintf(stderr, "gear %s takes no config\n", g.Name)
 		return 2
-	}
-	if *fetch && *data == "" && *models == "" {
-		_, _ = fmt.Fprintln(stderr, "--fetch needs --data DIR or --models DIR")
+	case *fetch && !anyDir:
+		_, _ = fmt.Fprintln(stderr, "--fetch needs a data or models directory")
 		return 2
 	}
 	if (*socket == "") == (*port == 0) {
@@ -220,20 +224,16 @@ func Main(g Gear, args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	config.Models = *models
-	var health func() []string
-	if *data != "" || *models != "" {
-		if *fetch {
-			if err := datapack.InstallDirs(*data, *models, g.Manifest); err != nil {
-				log.Error("fetch data packages and models", "err", err)
-				return 1
-			}
+	for _, p := range gears[1:] {
+		if config.Needs == nil {
+			config.Needs = map[string]Needed{}
 		}
-		installed, err := datapack.SnapshotDirs(*data, *models, g.Manifest)
-		if err != nil {
-			log.Error("data packages and models", "err", err)
-			return 1
-		}
-		health = installed.Check
+		config.Needs[p.name] = Needed{Data: p.data, Models: p.models}
+	}
+	check, err := watch(gears, *fetch, time.Now)
+	if err != nil {
+		log.Error("data packages and models", "err", err)
+		return 1
 	}
 	if g.Open != nil {
 		h, err := g.Open(*data, config)
@@ -251,7 +251,7 @@ func Main(g Gear, args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	log.Info("serving", "addr", ln.Addr().String(), "ui", *ui)
-	if err := Serve(ctx, mux(g, *ui, health, log), ln, 10*time.Second); err != nil {
+	if err := Serve(ctx, mux(g, *ui, check, log), ln, 10*time.Second); err != nil {
 		log.Error("serve", "err", err)
 		return 1
 	}
@@ -266,4 +266,125 @@ func readFile(name string) ([]byte, error) {
 	}
 	defer func() { _ = root.Close() }()
 	return root.ReadFile(filepath.Base(name))
+}
+
+type placed struct {
+	name, data, models string
+	manifest           []byte
+	m                  datapack.Manifest
+	dataFlag           string
+	modelsFlag         string
+}
+
+func placeChain(g Gear, data, models string, needData, needModels map[string]string) ([]placed, error) {
+	m, err := datapack.ParseManifest(g.Manifest)
+	if err != nil {
+		return nil, err
+	}
+	out := []placed{{name: g.Name, data: data, models: models, manifest: g.Manifest, m: m, dataFlag: "--data DIR", modelsFlag: "--models DIR"}}
+	seen := map[string]bool{g.Name: true}
+	for i := 0; i < len(out); i++ {
+		for _, n := range out[i].m.Needs {
+			if seen[n.Gear] {
+				continue
+			}
+			seen[n.Gear] = true
+			b, ok := g.Needs[n.Gear]
+			if !ok {
+				return nil, fmt.Errorf("gear %s needs %s: give its manifest in Gear.Needs", out[i].name, n.Gear)
+			}
+			nm, err := datapack.ParseManifest(b)
+			if err != nil {
+				return nil, fmt.Errorf("gear %s: %w", n.Gear, err)
+			}
+			out = append(out, placed{
+				name: n.Gear, data: needData[n.Gear], models: needModels[n.Gear], manifest: b, m: nm,
+				dataFlag: "--need-data " + n.Gear + "=DIR", modelsFlag: "--need-models " + n.Gear + "=DIR",
+			})
+		}
+	}
+	for name := range g.Needs {
+		if !seen[name] {
+			return nil, fmt.Errorf("Gear.Needs gives %s, which no Gear of the chain needs", name)
+		}
+	}
+	for _, dirs := range []map[string]string{needData, needModels} {
+		for name := range dirs {
+			if !seen[name] || name == g.Name {
+				return nil, fmt.Errorf("%s is not a Gear of the needs chain", name)
+			}
+		}
+	}
+	return out, nil
+}
+
+func (p placed) check() string {
+	hasData, hasModels := len(p.m.Data)+len(p.m.Provided) > 0, len(p.m.Models) > 0
+	switch {
+	case hasData && p.data == "":
+		return fmt.Sprintf("gear %s needs %s", p.name, p.dataFlag)
+	case !hasData && p.data != "":
+		return fmt.Sprintf("gear %s reads no data packages", p.name)
+	case hasModels && p.models == "":
+		return fmt.Sprintf("gear %s needs %s", p.name, p.modelsFlag)
+	case !hasModels && p.models != "":
+		return fmt.Sprintf("gear %s lists no models", p.name)
+	}
+	return ""
+}
+
+func gearDir(dirs map[string]string) func(string) error {
+	return func(v string) error {
+		name, dir, ok := strings.Cut(v, "=")
+		switch {
+		case !ok || name == "" || dir == "":
+			return errors.New("want GEAR=DIR")
+		case dirs[name] != "":
+			return fmt.Errorf("%s given twice", name)
+		}
+		dirs[name] = dir
+		return nil
+	}
+}
+
+func prefixed(prefix string, lines []string) []string {
+	for i, l := range lines {
+		lines[i] = prefix + l
+	}
+	return lines
+}
+
+func watch(gears []placed, fetch bool, now func() time.Time) (health, error) {
+	var checks []health
+	for _, p := range gears {
+		if p.data == "" && p.models == "" {
+			continue
+		}
+		if fetch {
+			if err := datapack.InstallDirs(p.data, p.models, p.manifest); err != nil {
+				return nil, fmt.Errorf("fetch %s: %w", p.name, err)
+			}
+		}
+		installed, err := datapack.SnapshotDirs(p.data, p.models, p.manifest)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", p.name, err)
+		}
+		prefix := ""
+		if p.name != gears[0].name {
+			prefix = p.name + "/"
+		}
+		checks = append(checks, func() (problems, stale []string) {
+			return prefixed(prefix, installed.Check()), prefixed(prefix, installed.Stale(now()))
+		})
+	}
+	if len(checks) == 0 {
+		return nil, nil
+	}
+	return func() (problems, stale []string) {
+		for _, c := range checks {
+			p, s := c()
+			problems, stale = append(problems, p...), append(stale, s...)
+		}
+		return problems, stale
+	}, nil
 }
