@@ -1,0 +1,3 @@
+name: ci
+on: {push: {branches: [main], tags: ['go/v*']}}
+jobs: {check: {uses: ZhijieGears/.github/.github/workflows/go-lib.yml@main}}
