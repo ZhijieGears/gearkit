@@ -42,7 +42,7 @@ type Provided struct {
 }
 
 // Manifest is what gearkit reads of a Gear's gear.yaml. Models are released like raw files and loaded like them, but
-// installed in their own directory (launchpad docs/platform/gears.md section 3.3: setup's .gears/models).
+// installed in their own directory (launchpad docs/platform/gears.md section 3.3: setup's .gears/models/<Gear>).
 type Manifest struct {
 	Data     []Published `yaml:"data"`
 	Provided []Provided  `yaml:"provided"`

@@ -16,8 +16,8 @@ import (
 // Config is a Gear's configuration: a JSON object in the shape of the manifest's config schema. Every Gear
 // reads lazy, the units that load on first use instead of at start-up (launchpad
 // docs/platform/performance.md section 2); the rest of the object is the Gear's own. Models is not in the object:
-// it is the directory of the manifest's models, set by serve --models and by launchpad to setup's .gears/models
-// (launchpad docs/platform/gears.md section 3.3).
+// it is the directory of the manifest's models, set by serve --models and by launchpad to setup's
+// .gears/models/<Gear> (launchpad docs/platform/gears.md section 3.3).
 type Config struct {
 	Lazy   []string `json:"lazy,omitempty"`
 	Raw    json.RawMessage
@@ -57,8 +57,8 @@ func (c Config) IsLazy(unit string) bool {
 	return false
 }
 
-// LoadModes are the two times units load; tests run in both (launchpad docs/platform/performance.md
-// section 2).
+// LoadModes are the two times units load (launchpad docs/platform/performance.md section 2): tests run every case
+// eagerly and check each unit's first use lazily; bench/load measures both.
 func LoadModes() map[string]Config {
 	return map[string]Config{"eager": {}, "lazy": {Lazy: []string{"*"}}}
 }
