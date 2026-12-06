@@ -335,6 +335,16 @@ func TestSameDayVersion(t *testing.T) {
 			t.Errorf("%q: %v", bad, err)
 		}
 	}
+	for _, c := range []struct{ listed, want string }{{"2026.12.06.2", "2026.12.06.2"}, {"2026.12.06", "2026.12.06"}, {"2026.12.05.3", "2026.12.06"}} {
+		listing := []byte("data:\n  - {name: words, format: 1, version: \"" + c.listed + "\", release: https://example.com/words.gpk, size: 1, sha256: x, license: CC0-1.0}\n")
+		var stdout bytes.Buffer
+		if err := Run(listing, r, []string{"build", "words", src, out}, &stdout); err != nil {
+			t.Fatalf("listed %s: %v", c.listed, err)
+		}
+		if p, err := datapack.Open(out, "words.gpk"); err != nil || p.Meta.Version != c.want {
+			t.Errorf("the manifest lists %s, the sources give 2026.12.06: built %q, %v; want %s", c.listed, p.Meta.Version, err, c.want)
+		}
+	}
 	manifest := []byte("provided:\n  - {name: sizes, format: 1, columns: [code], keys: {code: [code]}}\n")
 	in := filepath.Join(src, "sizes.csv")
 	if err := os.WriteFile(in, []byte("valid_from,valid_to,code\n,,S\n"), 0o600); err != nil {

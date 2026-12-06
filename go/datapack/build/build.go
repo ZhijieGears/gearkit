@@ -13,7 +13,8 @@
 //
 // A table's version is the latest retrieval date, 2026.12.06 (today's date for csv); when that version is released
 // and the sources change again the same day, the version is given as 2026.12.06.<n>, n from 2 (launchpad
-// docs/platform/gears.md section 3.3). It is distinct from the tag data/<table>/<version>/<n>, which adds packages
+// docs/platform/gears.md section 3.3). Without a version, build takes the manifest's version of the table when it
+// is such a same-day version of the sources' date, so a rebuild gives the listed packages. It is distinct from the tag data/<table>/<version>/<n>, which adds packages
 // built from the same sources to a released version.
 package build
 
@@ -181,6 +182,19 @@ func dataVersion(date, given string) (string, error) {
 	return "", fmt.Errorf("version %q: the sources give %s, or %s.<n> with n from 2 when %s is released and the sources changed the same day", given, version, version, version)
 }
 
+// listedSameDay is the version the manifest lists for the table when it is a same-day version of the sources' date,
+// so that a build without a version gives the released packages again.
+func listedSameDay(m datapack.Manifest, table, date string) string {
+	for _, d := range m.Data {
+		if datapack.OfTable(d.Name, table) {
+			if v, err := dataVersion(date, d.Version); err == nil {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
 func makeDir(path string) (*os.Root, error) {
 	parent, err := os.OpenRoot(filepath.Dir(path))
 	if err != nil {
@@ -301,6 +315,9 @@ func build(manifest []byte, table string, r Recipe, dir, out, given string, stdo
 			return fmt.Errorf("%s does not match the sha256 in sources.json", s.File)
 		}
 		latest = max(latest, s.Retrieved)
+	}
+	if given == "" {
+		given = listedSameDay(m, table, latest)
 	}
 	version, err := dataVersion(latest, given)
 	if err != nil {
