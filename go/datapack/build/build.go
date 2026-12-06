@@ -1,15 +1,20 @@
 // Package build is the command line of a Gear's data package builder:
 //
 //	fetch <table> <sources dir>                       download the sources the recipe offers today and record them in sources.json
-//	build <table> <sources dir> <out dir>             build the table's packages from the recorded sources only: <table>.gpk, or one
+//	build <table> <sources dir> <out dir> [<version>] build the table's packages from the recorded sources only: <table>.gpk, or one
 //	                                                  package per unit of a split table (a provided table takes its columns and keys from the manifest)
 //	build <name> <out dir>                            build a raw file (Recipe.File) from its pinned inputs and check its sha256
-//	csv <table> <file.csv> <out dir>                  build a provided table from the project's CSV
+//	csv <table> <file.csv> <out dir> [<version>]      build a provided table from the project's CSV
 //	release <table> <file.gpk | dir>                  check that the manifest lists the package (or every package of the table in dir), print the release notes
 //	list <table> <dir> <repository url> <gear.yaml>   write the data entries of the table's packages in dir into gear.yaml
 //
 // The sources dir is the archive of what a build reads: fetch replaces a file
 // only when its bytes changed and removes the files the recipe no longer offers.
+//
+// A table's version is the latest retrieval date, 2026.12.06 (today's date for csv); when that version is released
+// and the sources change again the same day, the version is given as 2026.12.06.<n>, n from 2 (launchpad
+// docs/platform/gears.md section 3.3). It is distinct from the tag data/<table>/<version>/<n>, which adds packages
+// built from the same sources to a released version.
 package build
 
 import (
@@ -25,6 +30,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -115,16 +121,16 @@ func Main(manifest []byte, recipes map[string]Recipe) {
 }
 
 func Run(manifest []byte, recipes map[string]Recipe, args []string, stdout io.Writer) error {
-	usage := fmt.Errorf("usage: fetch <table> <sources dir> | build <table> <sources dir> <out dir> | build <name> <out dir> | csv <table> <file.csv> <out dir> | release <table> <file.gpk | dir> | list <table> <dir> <repository url> <gear.yaml>")
+	usage := fmt.Errorf("usage: fetch <table> <sources dir> | build <table> <sources dir> <out dir> [<version>] | build <name> <out dir> | csv <table> <file.csv> <out dir> [<version>] | release <table> <file.gpk | dir> | list <table> <dir> <repository url> <gear.yaml>")
 	if len(args) < 3 {
 		return usage
 	}
 	cmd, table := args[0], args[1]
 	if cmd == "csv" {
-		if len(args) != 4 {
+		if len(args) != 4 && len(args) != 5 {
 			return usage
 		}
-		return fromCSV(manifest, table, args[2], args[3], stdout)
+		return fromCSV(manifest, table, args[2], args[3], optional(args, 4), stdout)
 	}
 	r, ok := recipes[table]
 	file := ok && r.File != nil
@@ -149,10 +155,30 @@ func Run(manifest []byte, recipes map[string]Recipe, args []string, stdout io.Wr
 	switch {
 	case cmd == "fetch" && len(args) == 3:
 		return fetch(r, args[2])
-	case cmd == "build" && len(args) == 4:
-		return build(manifest, table, r, args[2], args[3], stdout)
+	case cmd == "build" && (len(args) == 4 || len(args) == 5):
+		return build(manifest, table, r, args[2], args[3], optional(args, 4), stdout)
 	}
 	return usage
+}
+
+func optional(args []string, i int) string {
+	if len(args) > i {
+		return args[i]
+	}
+	return ""
+}
+
+var sameDay = regexp.MustCompile(`^\.([2-9]|[1-9][0-9]+)$`)
+
+func dataVersion(date, given string) (string, error) {
+	version := strings.ReplaceAll(date, "-", ".")
+	if given == "" || given == version {
+		return version, nil
+	}
+	if n, ok := strings.CutPrefix(given, version); ok && sameDay.MatchString(n) {
+		return given, nil
+	}
+	return "", fmt.Errorf("version %q: the sources give %s, or %s.<n> with n from 2 when %s is released and the sources changed the same day", given, version, version, version)
 }
 
 func makeDir(path string) (*os.Root, error) {
@@ -247,7 +273,7 @@ func recorded(root *os.Root) ([]datapack.Source, error) {
 	return srcs, nil
 }
 
-func build(manifest []byte, table string, r Recipe, dir, out string, stdout io.Writer) error {
+func build(manifest []byte, table string, r Recipe, dir, out, given string, stdout io.Writer) error {
 	m, err := datapack.ParseManifest(manifest)
 	if err != nil {
 		return err
@@ -276,7 +302,10 @@ func build(manifest []byte, table string, r Recipe, dir, out string, stdout io.W
 		}
 		latest = max(latest, s.Retrieved)
 	}
-	version := strings.ReplaceAll(latest, "-", ".")
+	version, err := dataVersion(latest, given)
+	if err != nil {
+		return err
+	}
 	for _, p := range specs {
 		used := srcs
 		if p.Files != nil {
@@ -319,7 +348,7 @@ func build(manifest []byte, table string, r Recipe, dir, out string, stdout io.W
 	return nil
 }
 
-func fromCSV(manifest []byte, table, file, out string, stdout io.Writer) error {
+func fromCSV(manifest []byte, table, file, out, given string, stdout io.Writer) error {
 	m, err := datapack.ParseManifest(manifest)
 	if err != nil {
 		return err
@@ -338,7 +367,10 @@ func fromCSV(manifest []byte, table, file, out string, stdout io.Writer) error {
 			return err
 		}
 		defer func() { _ = f.Close() }()
-		version := strings.ReplaceAll(time.Now().UTC().Format(time.DateOnly), "-", ".")
+		version, err := dataVersion(time.Now().UTC().Format(time.DateOnly), given)
+		if err != nil {
+			return err
+		}
 		b, err := datapack.FromCSV(t, version, f)
 		if err != nil {
 			return err

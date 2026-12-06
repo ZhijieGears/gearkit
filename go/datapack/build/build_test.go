@@ -303,3 +303,49 @@ func TestSplitTableBuildListRelease(t *testing.T) {
 		t.Error("a split recipe with a table-wide license")
 	}
 }
+
+func TestSameDayVersion(t *testing.T) {
+	src, out := t.TempDir(), t.TempDir()
+	words := []byte("a b")
+	if err := os.WriteFile(filepath.Join(src, "words.txt"), words, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	record := fmt.Sprintf(`[{"file": "words.txt", "url": "https://example.com/w", "retrieved": "2026-12-06", "sha256": %q}]`, sum(words))
+	if err := os.WriteFile(filepath.Join(src, "sources.json"), []byte(record), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := recipe(nil)
+	for _, c := range []struct{ given, want string }{{"", "2026.12.06"}, {"2026.12.06", "2026.12.06"}, {"2026.12.06.2", "2026.12.06.2"}, {"2026.12.06.13", "2026.12.06.13"}} {
+		args := []string{"build", "words", src, out}
+		if c.given != "" {
+			args = append(args, c.given)
+		}
+		var stdout bytes.Buffer
+		if err := Run(nil, r, args, &stdout); err != nil {
+			t.Fatalf("%q: %v", c.given, err)
+		}
+		p, err := datapack.Open(out, "words.gpk")
+		if err != nil || p.Meta.Version != c.want || !strings.HasPrefix(stdout.String(), "words "+c.want+" size ") {
+			t.Errorf("%q: version %q, out %q, %v; want %s", c.given, p.Meta.Version, stdout.String(), err, c.want)
+		}
+	}
+	for _, bad := range []string{"2026.12.06.1", "2026.12.06.02", "2026.12.06/2", "2026.12.05.2", "2026.12.07", "2026-12-06"} {
+		var stdout bytes.Buffer
+		if err := Run(nil, r, []string{"build", "words", src, out, bad}, &stdout); err == nil || !strings.Contains(err.Error(), "2026.12.06.<n>") {
+			t.Errorf("%q: %v", bad, err)
+		}
+	}
+	manifest := []byte("provided:\n  - {name: sizes, format: 1, columns: [code], keys: {code: [code]}}\n")
+	in := filepath.Join(src, "sizes.csv")
+	if err := os.WriteFile(in, []byte("valid_from,valid_to,code\n,,S\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	today := strings.ReplaceAll(time.Now().UTC().Format(time.DateOnly), "-", ".")
+	var stdout bytes.Buffer
+	if err := Run(manifest, nil, []string{"csv", "sizes", in, out, today + ".2"}, &stdout); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := datapack.Open(out, "sizes.gpk"); err != nil || p.Meta.Version != today+".2" {
+		t.Errorf("csv with %s.2: %v", today, err)
+	}
+}
