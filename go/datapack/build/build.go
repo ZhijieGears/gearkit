@@ -55,13 +55,14 @@ type Recipe struct {
 	// Updates is how often the source publishes, an ISO 8601 duration such as P1Y or P3M (launchpad
 	// docs/platform/gears.md section 3.3); empty when it publishes on no schedule. Packages and the manifest carry
 	// it, and a package is stale once that period has passed since its version date (datapack.Stale). Build may
-	// set Meta.Covers, the last date the source says its content is valid for.
+	// set Meta.Covers, the last date the source says its content is valid for. A split table gives it per unit in
+	// Package, since each country's or language's source keeps its own schedule.
 	Updates string
 	// Build reads the recorded files, sorted by file name.
 	Build func(sources *os.Root, recorded []datapack.Source) (datapack.Meta, []datapack.Row, error)
 	// Units splits a table whose content differs by country or language into one package per unit
 	// (launchpad docs/platform/gears.md section 3.3): country-<CC>, lang-<language> or common, each described
-	// by Unit instead of License, Attribution and Build.
+	// by Unit instead of License, Attribution, Updates and Build.
 	Units []string
 	Unit  func(unit string) Package
 	// File builds a raw file released like a package instead of a table (launchpad docs/platform/gears.md
@@ -92,8 +93,10 @@ type Input struct {
 type Package struct {
 	License     string
 	Attribution string
-	Files       []string
-	Build       func(sources *os.Root, recorded []datapack.Source) (datapack.Meta, []datapack.Row, error)
+	// Updates is the unit's source's publishing period, as Recipe.Updates.
+	Updates string
+	Files   []string
+	Build   func(sources *os.Root, recorded []datapack.Source) (datapack.Meta, []datapack.Row, error)
 }
 
 type spec struct {
@@ -103,10 +106,10 @@ type spec struct {
 
 func packages(table string, r Recipe) ([]spec, error) {
 	if len(r.Units) == 0 {
-		return []spec{{table, Package{License: r.License, Attribution: r.Attribution, Build: r.Build}}}, nil
+		return []spec{{table, Package{License: r.License, Attribution: r.Attribution, Updates: r.Updates, Build: r.Build}}}, nil
 	}
-	if r.Build != nil || r.License != "" || r.Attribution != "" || r.Unit == nil {
-		return nil, fmt.Errorf("table %s has units: describe each with Unit, not License, Attribution and Build", table)
+	if r.Build != nil || r.License != "" || r.Attribution != "" || r.Updates != "" || r.Unit == nil {
+		return nil, fmt.Errorf("table %s has units: describe each with Unit, not License, Attribution, Updates and Build", table)
 	}
 	out := make([]spec, 0, len(r.Units))
 	for _, u := range slices.Sorted(slices.Values(r.Units)) {
@@ -357,7 +360,7 @@ func build(manifest []byte, table string, r Recipe, dir, out, given string, stdo
 			return fmt.Errorf("%s: %w", p.name, err)
 		}
 		if meta.Updates != "" {
-			return fmt.Errorf("%s: the update period comes from the recipe's Updates, not Build", p.name)
+			return fmt.Errorf("%s: the update period comes from the recipe's or the unit's Updates, not Build", p.name)
 		}
 		for _, t := range m.Provided {
 			if t.Name != p.name {
@@ -373,7 +376,7 @@ func build(manifest []byte, table string, r Recipe, dir, out, given string, stdo
 		meta.License = p.License
 		meta.Attribution = p.Attribution
 		meta.Snapshot = r.Snapshot
-		meta.Updates = r.Updates
+		meta.Updates = p.Updates
 		meta.Sources = used
 		b, err := datapack.Build(meta, rows)
 		if err != nil {
