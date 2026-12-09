@@ -4,11 +4,14 @@
 
 | 文件夹 | 内容 | 谁用 |
 | --- | --- | --- |
+| `contract/` | 契约片段：几个 Gear 交换结果用的同一种格式，与语言无关（OpenAPI 3.0.3 的 `components`），每种语言从它生成类型；现在有 `docstruct.yaml`（文档结构） | 各 Gear 的契约引用它 |
 | `go/` | Go 模块 `github.com/ZhijieGears/gearkit/go`：单独运行的入口（`serve --socket PATH` 或 `--port N`、`--ui`、`--data DIR`、`--models DIR`、`--need-data GEAR=DIR`、`--need-models GEAR=DIR`、`--fetch`、`--config FILE`、`version`）、配置与加载单位、`/healthz`（装上的数据文件与模型在不在、大小变没变，哪些包可能过期）、`/manifest`、`Gear-Timeout` 头（剩余的时间预算，毫秒，作为请求的截止时间）、生成的服务拒绝的请求统一回 problem（RFC 9457，带 `code` 与 `retryable`）、优雅退出、JSON 日志 | Go 的 Gear |
 | `go/datapack` | 数据包 `.gpk`、照数据包发布的原始文件（编成 WASM 的库）与模型的读写、按清单打开与缓存下载；项目提供的表从 CSV 构建 | 读数据包或模型的 Go 的 Gear |
+| `go/docstruct` | `docstruct.yaml` 的 Go 类型（`Document`、`Page`、`Element`、`Box`、`Span`），读 JSON 时按片段的规则校验；片段原文 `docstruct.Fragment` | 读或写文档结构的 Go 的 Gear |
+| `go/cmd/fragment` | 把片段复制到 Gear 的 `contract/` | 各 Gear 的 `gen/generate.go` |
 | `go/datapack/build` | 数据包构建程序的命令行：取回来源、从存档构建、从 CSV 构建；从钉住的输入可复现地构建原始文件 | 各 Gear 的 `data/build` |
 
-别的语言与共用的契约片段，等第一个用到它们的 Gear 时再加。
+别的语言等第一个用到它的 Gear 时再加。
 
 ## 数据包
 
@@ -44,6 +47,21 @@
 - **快照**（只问“现在”的数据，例如 IP 归属地；launchpad `docs/platform/gears.md` 3.3 节）：构建程序的 `Recipe.Snapshot` 为真时，包只是来源最新的一期，元数据记 `snapshot: true`，每行都不封口（有一行带期间，构建时报错），查询不按日期。构建程序只提供最新的一期，所以存档里只有这一期。需要时手动取一期、发一版。
 - **可能过期**（launchpad `docs/platform/gears.md` 3.3 节）：来源按固定周期发布的表，构建程序写 `Recipe.Updates`（按国家或语言拆开的表在各单位的 `Package.Updates` 里各写各的：每个来源的周期不同），ISO 8601 的时长（只用年、月、周、日：`P1Y`、`P3M`、`P1W`）；它写进包的元数据与清单的 `updates`。包的版本是取回来源的日期，过了这个周期来源多半已经发了新的一期，包就“可能过期”：`datapack.Stale(版本, 周期, 日期)`、`Pack.Stale(日期)`、`Published.Stale(日期)`。没有固定周期的来源不写，永远不算过期；原始文件与模型是上游的版本，不写；构建程序的 `Build` 不能自己设周期。Gear 的回答在 `version` 旁边带 `stale`（`Pack.Stale(time.Now())`），调用方知道答案可能落后；`/healthz` 列出可能过期的包。来源写明内容管到哪一天的（例如一年的节假日只公布到年底），`Build` 把这一天写进元数据的 `covers`（`2026-12-31`），Gear 回答这一天之后的日期时可以据此说明。
 - **只到年或月的日期**：来源只给出年或年月时，表的构建程序取那一年或那个月的第一天，并在构建程序里写明是哪些日期。理由：格式只存日，查询的结果是确定的；在那一年（月）里的日期按变更以后的状态回答，与来源能确定的最早的一天一致；另存精度会让每个调用方都要处理“说不准”的结果，而来源本身给不出更多。
+
+## 契约片段
+
+- **一处定义**：片段的原文在 `contract/`，字段与规则（含义、取值范围、怎样校验）都写在它里面，这里不重复。每种语言的包带一份原文的副本，测试守着副本与原文一字不差（Go：`go/docstruct/docstruct.yaml`，改了原文跑 `go generate ./docstruct/...`），各语言的类型都对照它：Go 的测试核对每个 schema 的属性、必填与 `json` 标签一致，上限与类型的名字与常量一致。
+- **版本**：片段随 gearkit 的版本走。Gear 用的是它 `go.mod` 里 gearkit 的那一版：`cmd/fragment` 从这一版的包里取出片段，复制到 Gear 的 `contract/` 旁边，Gear 的契约用相对路径引用它，所以 Gear 的契约目录自成一体，别的语言、契约比较与控制台都读得到，不用联网。片段只做向后兼容的改动（加可选的属性、加元素类型，元素类型本来就是可扩展的枚举）；要不兼容时另起一个片段名，不改原名的意思。
+- **Go 的类型从 gearkit 来**：每个 schema 带 `x-ogen-type`，ogen 不再生成这些类型，生成的代码直接用 `docstruct` 的类型（ogen 把契约直接引用的 schema 生成成 `type Document docstruct.Document`，用时转换 `docstruct.Document(x)`；里面的字段已是 `docstruct` 的类型）。这些类型实现 ogen 的 `json.Marshaler`、`json.Unmarshaler`（用 jx 读写，不走反射）；ogen 不校验外部类型，所以 `Decode` 读完就按片段的规则校验，错误带 JSON Pointer，生成的服务回 `gear.invalid_request`。片段的上限是格式本身的；一个操作要更严的（一次最多几个文档、文字总长），写在它自己的 schema 里（包住引用的数组的 `maxItems`）或在代码里查。
+- **零值是“没给”**：`Level`、`Page`、`RowSpan`、`ColSpan` 为 0、`Box` 为 nil、`ID`、`Text` 为空即没有给出；JSON 里明写的 0 或空的 `id` 不合法（片段的最小值都是 1）。`encoding/json` 照 `json` 标签也能读写，但不校验；校验调 `Validate`。
+
+一个 Gear 用文档结构：
+
+1. `go get github.com/ZhijieGears/gearkit/go@<版本>`（不低于带 `docstruct` 的版本）。
+2. `gen/generate.go` 在 ogen 那一行之前加 `//go:generate go run github.com/ZhijieGears/gearkit/go/cmd/fragment ../contract docstruct`。
+3. 加 `gen/ogen.yml`，内容是 `parser: {allow_remote: true}`：ogen v1.27.0 把指向别的文件的 `$ref` 也算作外部引用，默认不解析；契约里只引用 `contract/` 里的文件。
+4. `contract/openapi.yaml` 用 `$ref: 'docstruct.yaml#/components/schemas/Document'`（`Element`、`Span`、`Box`、`Page` 同样），删掉自己写的同名 schema。
+5. `go generate ./gen/...`、`go mod tidy`，把 `contract/docstruct.yaml` 与 `gen/ogen.yml` 一起提交。
 
 ## 错误
 

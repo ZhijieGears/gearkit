@@ -1,0 +1,155 @@
+openapi: 3.0.3
+info:
+  title: docstruct
+  version: 1.0.0
+  description: |
+    The document structure that Gears exchange: what a reader of a source format (PDF, office files, images
+    through OCR, HTML, Markdown) gives, and what retrieval, extraction and citation work on. A Gear's contract
+    references these schemas from a copy of this file next to its openapi.yaml (gearkit's README, "Contract
+    fragments"); every language generates its types from this file, and x-ogen-type names the Go type in
+    gearkit (github.com/ZhijieGears/gearkit/go/docstruct) that ogen uses instead of generating one.
+
+    A document is a tree of elements. Reading order is array order, depth first: a document's elements, and the
+    children of each element, are listed in the order a person reads them. A reader that cannot tell the order
+    (a scanned page with several columns) gives its best guess; there is no separate order field.
+
+    Text and offsets: an element's text is its own text only; an element has text or children, never both
+    (a docx table cell holding two paragraphs is a cell with two paragraph children). Every offset is a count of
+    Unicode code points in an element's text (the first code point is 0; an end is exclusive), the same in every
+    language whatever its string encoding.
+
+    Pages and coordinates: page numbers count from 1 (the page of a PDF, the slide of a presentation, the sheet of
+    a workbook). A box is x0, y0 (the top left corner) and x1, y1 (the bottom right corner) on the element's page,
+    with the origin at the top left of the page and y growing downwards, in the document's unit: pt, a PDF point
+    (1/72 inch; PDF, office pages and slides), or px, a pixel of the source image (OCR, photos). A PDF reader
+    turns PDF user space (origin at the bottom left) into this by y = page height - y. An element without a page
+    or box is on the page and in the box of its nearest ancestor that has one.
+
+    Ids: an element's id says where the reader found it in the source, as a path in that format's own terms, and is
+    unique in the document. Elements without one are cited by their JSON Pointer in the document
+    (/elements/3/children/0), so a citation is always the id when there is one, else the pointer.
+
+    Elements nest at most 64 levels deep (a top-level element is level 1).
+
+    How readers map office formats:
+    - docx: the body's paragraphs in order are paragraph, heading (the outline level of the paragraph's style,
+      Heading 1 is level 1; the Title style is title) and list_item (level: the numbering level + 1); a table is
+      a table with row children, each with cell children (row_span, col_span from vMerge and gridSpan; a merged
+      continuation cell is left out), whose children are the cell's paragraphs and nested tables. Headers and
+      footers are page_header and page_footer (once each, before or after the body, unless the reader lays out
+      pages); footnotes and endnotes are footnote elements after the body, in order. Ids: body/<n> for the
+      n-th block of the body from 0, body/<n>/rows/<r>/cells/<c>/<k> inside tables, header/<n>, footer/<n>,
+      footnote/<id>, endnote/<id>.
+    - pptx: each slide is a group (id slides/<n> from 1, page n) whose children are its shapes in reading order
+      (title placeholders as title, other text frames as group with paragraph and list_item children, tables as
+      table, pictures as figure); the slide's notes are a group (slides/<n>/notes) after the shapes. Boxes in pt
+      from the slide's top left corner.
+    - xlsx: each sheet is a group (id the sheet's name, page its position from 1) whose children are its rows
+      that hold a value, as row elements (id <sheet>!<row number>) with cell children (id <sheet>!B4, text the
+      value as the sheet displays it); merged ranges give row_span and col_span. Sheets have no boxes.
+  license:
+    name: Apache-2.0
+paths: {}
+components:
+  schemas:
+    Document:
+      x-ogen-type: github.com/ZhijieGears/gearkit/go/docstruct.Document
+      type: object
+      required: [elements]
+      properties:
+        unit:
+          type: string
+          enum: [pt, px]
+          default: pt
+          description: The unit of every box and page size in the document
+        pages:
+          type: array
+          maxItems: 1000000
+          description: The size of each page, page 1 first (none for sources without page sizes, such as sheets)
+          items: {$ref: '#/components/schemas/Page'}
+        elements:
+          type: array
+          maxItems: 1000000
+          description: The document's top-level elements in reading order
+          items: {$ref: '#/components/schemas/Element'}
+    Page:
+      x-ogen-type: github.com/ZhijieGears/gearkit/go/docstruct.Page
+      type: object
+      required: [width, height]
+      properties:
+        width: {type: number, exclusiveMinimum: true, minimum: 0}
+        height: {type: number, exclusiveMinimum: true, minimum: 0}
+    Element:
+      x-ogen-type: github.com/ZhijieGears/gearkit/go/docstruct.Element
+      type: object
+      required: [type]
+      properties:
+        type:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: '^[a-z][a-z0-9_]*$'
+          description: |
+            title, heading: start a section (title above every heading level). paragraph, list_item, code, formula,
+            caption, footnote, page_header, page_footer: blocks of text. table, row, cell: a table's rows and their
+            cells, as children. figure, group: other elements as children (a slide, a sheet, a text frame, a
+            picture with its caption). The set may grow: a consumer reads a type it does not know as a block of
+            text, or as a group when it has children.
+          x-extensible-enum: [title, heading, paragraph, list_item, code, formula, caption, footnote, page_header, page_footer, table, row, cell, figure, group]
+        id:
+          type: string
+          minLength: 1
+          maxLength: 1000
+          description: Where the reader found the element in the source (body/4/rows/1/cells/0, slides/3, Sheet1!B4); unique in the document
+        text:
+          type: string
+          maxLength: 4000000
+          description: The element's own text; not with children
+        level:
+          type: integer
+          minimum: 1
+          maximum: 9
+          description: heading - the heading level, 1 the highest (a heading without one is level 1); list_item - the nesting depth, 1 the outermost. Not on other types
+        page:
+          type: integer
+          minimum: 1
+          description: The page, slide or sheet the element is on, from 1; at most the number of pages when pages are given
+        box: {$ref: '#/components/schemas/Box'}
+        row_span:
+          type: integer
+          minimum: 1
+          maximum: 1000000
+          description: (cell only) Rows the cell covers, 1 when not given
+        col_span:
+          type: integer
+          minimum: 1
+          maximum: 1000000
+          description: (cell only) Columns the cell covers, 1 when not given
+        children:
+          type: array
+          maxItems: 1000000
+          description: The element's children in reading order; not with text
+          items: {$ref: '#/components/schemas/Element'}
+    Box:
+      x-ogen-type: github.com/ZhijieGears/gearkit/go/docstruct.Box
+      type: object
+      required: [x0, y0, x1, y1]
+      description: A rectangle on a page, in the document's unit, from the top left corner of the page; x0 <= x1, y0 <= y1
+      properties:
+        x0: {type: number}
+        y0: {type: number}
+        x1: {type: number}
+        y1: {type: number}
+    Span:
+      x-ogen-type: github.com/ZhijieGears/gearkit/go/docstruct.Span
+      type: object
+      required: [start, end]
+      description: |
+        A stretch of an element's text, citing where a result comes from. For a plain text with no document, element
+        is left out and the offsets are in that text.
+      properties:
+        element: {type: string, minLength: 1, maxLength: 1000, description: 'The element''s id, or its JSON Pointer in the document when it has none'}
+        start: {type: integer, minimum: 0, description: Code point offset of the first code point}
+        end: {type: integer, minimum: 0, description: Code point offset after the last code point; not less than start}
+        page: {type: integer, minimum: 1, description: The element's page (its own or its nearest ancestor's)}
+        box: {$ref: '#/components/schemas/Box'}
