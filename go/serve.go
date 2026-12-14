@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -22,7 +23,10 @@ import (
 	"github.com/ZhijieGears/gearkit/go/datapack"
 )
 
-const TimeoutHeader = "Gear-Timeout"
+const (
+	TimeoutHeader = "Gear-Timeout"
+	healthTimeout = 5 * time.Second
+)
 
 type Gear struct {
 	Name     string
@@ -30,23 +34,34 @@ type Gear struct {
 	Manifest []byte
 	// Needs are the manifests of every Gear of the needs chain (gear.yaml needs, launchpad docs/platform/gears.md
 	// section 2.2), by name: serve installs, checks and places their data and models like this Gear's.
-	Needs   map[string][]byte
-	Handler http.Handler
-	Open    func(dataDir string, c Config) (http.Handler, error)
-	UI      fs.FS
+	Needs map[string][]byte
+	// Databases are the stored data of the Gears of the chain whose manifest declares database, this one included,
+	// by name: database.For(Migrations). serve takes the URLs from the environment, since a list of processes shows
+	// flags: GEAR_DATABASE_URL for the Gear's own role, GEAR_DATABASE_URL_MIGRATE for the owner of the tables if that
+	// is another one; for a needed Gear GEAR_NEED_DATABASE_URL_<NAME> and GEAR_NEED_DATABASE_URL_MIGRATE_<NAME>
+	// (launchpad gears/README.md section 2.2).
+	Databases map[string]Database
+	Handler   http.Handler
+	Open      func(dataDir string, c Config) (http.Handler, error)
+	UI        fs.FS
+}
+
+type Database interface {
+	Prepare(ctx context.Context, gear string, m datapack.Database, migrateURL, url string) error
+	Check(ctx context.Context, url string) error
 }
 
 func Mux(g Gear, withUI bool, log *slog.Logger) http.Handler { return mux(g, withUI, nil, log) }
 
-type health func() (problems, stale []string)
+type health func(ctx context.Context) (problems, stale []string)
 
 func mux(g Gear, withUI bool, check health, log *slog.Logger) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		var problems, stale []string
 		if check != nil {
-			problems, stale = check()
+			problems, stale = check(r.Context())
 		}
 		status := "ok"
 		if len(problems) > 0 {
@@ -153,7 +168,7 @@ func Main(g Gear, args []string, stdout, stderr io.Writer) int {
 	log := slog.New(slog.NewJSONHandler(stdout, nil)).With("gear", g.Name, "version", g.Version)
 	slog.SetDefault(log)
 	if len(args) == 0 {
-		_, _ = fmt.Fprintf(stderr, "usage: gear-%s serve [--socket PATH | --port N] [--ui] [--data DIR] [--models DIR] [--need-data GEAR=DIR]... [--need-models GEAR=DIR]... [--fetch] [--config FILE] | version\n", g.Name)
+		_, _ = fmt.Fprintf(stderr, "usage: gear-%s serve [--socket PATH | --port N] [--ui] [--data DIR] [--models DIR] [--need-data GEAR=DIR]... [--need-models GEAR=DIR]... [--fetch] [--config FILE] | version\na Gear with stored data finds its PostgreSQL in the environment: GEAR_DATABASE_URL, and GEAR_DATABASE_URL_MIGRATE if another role owns the tables\n", g.Name)
 		return 2
 	}
 	switch args[0] {
@@ -184,6 +199,10 @@ func Main(g Gear, args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		log.Error("manifest", "err", err)
 		return 1
+	}
+	if err := placeDatabases(gears, g.Databases, os.Getenv); err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
+		return 2
 	}
 	anyDir := false
 	for _, p := range gears {
@@ -223,17 +242,28 @@ func Main(g Gear, args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 	}
-	config.Models = *models
+	config.Models, config.Database = *models, gears[0].databaseURL
 	for _, p := range gears[1:] {
 		if config.Needs == nil {
 			config.Needs = map[string]Needed{}
 		}
-		config.Needs[p.name] = Needed{Data: p.data, Models: p.models}
+		config.Needs[p.name] = Needed{Data: p.data, Models: p.models, Database: p.databaseURL}
 	}
 	check, err := watch(gears, *fetch, time.Now)
 	if err != nil {
 		log.Error("data packages and models", "err", err)
 		return 1
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	for _, p := range gears {
+		if p.database == nil {
+			continue
+		}
+		if err := p.database.Prepare(ctx, p.name, *p.m.Database, p.migrateURL, p.databaseURL); err != nil {
+			log.Error("database", "of", p.name, "err", err)
+			return 1
+		}
 	}
 	if g.Open != nil {
 		h, err := g.Open(*data, config)
@@ -248,8 +278,6 @@ func Main(g Gear, args []string, stdout, stderr io.Writer) int {
 		log.Error("listen", "err", err)
 		return 1
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	log.Info("serving", "addr", ln.Addr().String(), "ui", *ui)
 	if err := Serve(ctx, mux(g, *ui, check, log), ln, 10*time.Second); err != nil {
 		log.Error("serve", "err", err)
@@ -274,6 +302,9 @@ type placed struct {
 	m                  datapack.Manifest
 	dataFlag           string
 	modelsFlag         string
+
+	database                Database
+	databaseURL, migrateURL string
 }
 
 func placeChain(g Gear, data, models string, needData, needModels map[string]string) ([]placed, error) {
@@ -318,6 +349,36 @@ func placeChain(g Gear, data, models string, needData, needModels map[string]str
 	return out, nil
 }
 
+func placeDatabases(gears []placed, databases map[string]Database, getenv func(string) string) error {
+	for name := range databases {
+		if !slices.ContainsFunc(gears, func(p placed) bool { return p.name == name && p.m.Database != nil }) {
+			return fmt.Errorf("Gear.Databases gives %s, which is no Gear of the chain that declares a database", name)
+		}
+	}
+	for i := range gears {
+		p := &gears[i]
+		if p.m.Database == nil {
+			continue
+		}
+		if p.database = databases[p.name]; p.database == nil {
+			return fmt.Errorf("gear %s declares a database: give its migrations in Gear.Databases", p.name)
+		}
+		app, migrate := "GEAR_DATABASE_URL", "GEAR_DATABASE_URL_MIGRATE"
+		if i > 0 {
+			upper := strings.ToUpper(strings.ReplaceAll(p.name, "-", "_"))
+			app, migrate = "GEAR_NEED_DATABASE_URL_"+upper, "GEAR_NEED_DATABASE_URL_MIGRATE_"+upper
+		}
+		p.databaseURL, p.migrateURL = getenv(app), getenv(migrate)
+		if p.databaseURL == "" {
+			return fmt.Errorf("gear %s stores data: set %s in the environment to the PostgreSQL URL of its role", p.name, app)
+		}
+		if p.migrateURL == "" {
+			p.migrateURL = p.databaseURL
+		}
+	}
+	return nil
+}
+
 func (p placed) check() string {
 	hasData, hasModels := len(p.m.Data)+len(p.m.Provided) > 0, len(p.m.Models) > 0
 	switch {
@@ -357,6 +418,20 @@ func prefixed(prefix string, lines []string) []string {
 func watch(gears []placed, fetch bool, now func() time.Time) (health, error) {
 	var checks []health
 	for _, p := range gears {
+		prefix := ""
+		if p.name != gears[0].name {
+			prefix = p.name + "/"
+		}
+		if p.database != nil {
+			checks = append(checks, func(ctx context.Context) (problems, stale []string) {
+				ctx, cancel := context.WithTimeout(ctx, healthTimeout)
+				defer cancel()
+				if err := p.database.Check(ctx, p.databaseURL); err != nil {
+					problems = []string{prefix + "database: " + err.Error()}
+				}
+				return problems, nil
+			})
+		}
 		if p.data == "" && p.models == "" {
 			continue
 		}
@@ -369,20 +444,16 @@ func watch(gears []placed, fetch bool, now func() time.Time) (health, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", p.name, err)
 		}
-		prefix := ""
-		if p.name != gears[0].name {
-			prefix = p.name + "/"
-		}
-		checks = append(checks, func() (problems, stale []string) {
+		checks = append(checks, func(context.Context) (problems, stale []string) {
 			return prefixed(prefix, installed.Check()), prefixed(prefix, installed.Stale(now()))
 		})
 	}
 	if len(checks) == 0 {
 		return nil, nil
 	}
-	return func() (problems, stale []string) {
+	return func(ctx context.Context) (problems, stale []string) {
 		for _, c := range checks {
-			p, s := c()
+			p, s := c(ctx)
 			problems, stale = append(problems, p...), append(stale, s...)
 		}
 		return problems, stale

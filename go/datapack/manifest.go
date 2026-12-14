@@ -49,7 +49,17 @@ type Manifest struct {
 	Provided []Provided  `yaml:"provided"`
 	Models   []Published `yaml:"models"`
 	Needs    []Need      `yaml:"needs"`
+	Database *Database   `yaml:"database"`
 }
+
+// Database is there when the Gear stores data in the schema gear_<name> of the project's PostgreSQL (launchpad
+// gears/README.md section 2.2): the lowest major version it runs on and the extensions its migrations create.
+type Database struct {
+	Postgres   int      `yaml:"postgres"`
+	Extensions []string `yaml:"extensions"`
+}
+
+const oldestPostgres = 16
 
 // Need is a Gear this one calls, with the major version of its contract (launchpad docs/platform/gears.md section 2.2).
 type Need struct {
@@ -85,6 +95,9 @@ func ParseManifest(b []byte) (Manifest, error) {
 		if d.File == "" || d.Format != 0 || d.File != filepath.Base(d.File) || strings.HasPrefix(d.File, ".") {
 			return m, fmt.Errorf("manifest: model %s needs a plain file name and has no format", d.Name)
 		}
+	}
+	if m.Database != nil && m.Database.Postgres < oldestPostgres {
+		return m, fmt.Errorf("manifest: database.postgres is %d: give the lowest major version the Gear runs on, %d or later", m.Database.Postgres, oldestPostgres)
 	}
 	names := map[string]bool{}
 	for _, n := range m.unitNames() {

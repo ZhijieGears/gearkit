@@ -406,3 +406,16 @@ func TestManifestModels(t *testing.T) {
 		}
 	}
 }
+
+func TestManifestDatabase(t *testing.T) {
+	for entry, ok := range map[string]bool{
+		"database: {postgres: 16}":                       true,
+		"database: {postgres: 18, extensions: [vector]}": true,
+		"database: {extensions: [vector]}":               false,
+		"database: {postgres: 15}":                       false,
+	} {
+		if _, err := ParseManifest([]byte(entry)); (err == nil) != ok {
+			t.Errorf("%s: %v", entry, err)
+		}
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"maps"
@@ -515,5 +516,94 @@ func TestConfigOfNeededGears(t *testing.T) {
 	c.Needs = map[string]Needed{"identifier": {Data: "/d"}}
 	if dir, n, err := c.Need("identifier"); err != nil || dir != "/d" || string(n.Raw) != "{}" || n.Lazy != nil {
 		t.Fatalf("a needed Gear without a config: %q %+v %v", dir, n, err)
+	}
+}
+
+type fakeDatabase struct {
+	prepared *[]string
+	down     *bool
+}
+
+func (f fakeDatabase) Prepare(_ context.Context, gear string, m datapack.Database, migrateURL, url string) error {
+	*f.prepared = append(*f.prepared, fmt.Sprint(gear, " ", m.Postgres, " ", migrateURL, " ", url))
+	return nil
+}
+
+func (f fakeDatabase) Check(context.Context, string) error {
+	if f.down != nil && *f.down {
+		return errors.New("gone")
+	}
+	return nil
+}
+
+func TestMainPreparesTheDatabasesOfTheChain(t *testing.T) {
+	var prepared []string
+	g := testGear()
+	g.Handler = nil
+	g.Manifest = []byte("name: demo\ndatabase: {postgres: 16}\nneeds:\n  - {gear: doc-store, major: 1}\n  - {gear: plain, major: 1}\n")
+	g.Needs = map[string][]byte{"doc-store": []byte("database: {postgres: 17, extensions: [vector]}\n"), "plain": []byte("name: plain\n")}
+	var got Config
+	g.Open = func(_ string, c Config) (http.Handler, error) { got = c; return nil, errors.New("opened") }
+	run := func() (int, string) {
+		var out, errOut bytes.Buffer
+		return Main(g, []string{"serve", "--port", "1"}, &out, &errOut), out.String() + errOut.String()
+	}
+	if code, out := run(); code != 2 || !strings.Contains(out, "Gear.Databases") {
+		t.Fatalf("without migrations: %d %s", code, out)
+	}
+	g.Databases = map[string]Database{"demo": fakeDatabase{prepared: &prepared}, "doc-store": fakeDatabase{prepared: &prepared}}
+	if code, out := run(); code != 2 || !strings.Contains(out, "set GEAR_DATABASE_URL") {
+		t.Fatalf("without a URL: %d %s", code, out)
+	}
+	t.Setenv("GEAR_DATABASE_URL", "postgres://own")
+	if code, out := run(); code != 2 || !strings.Contains(out, "set GEAR_NEED_DATABASE_URL_DOC_STORE") {
+		t.Fatalf("without the needed Gear's URL: %d %s", code, out)
+	}
+	t.Setenv("GEAR_NEED_DATABASE_URL_DOC_STORE", "postgres://needed")
+	t.Setenv("GEAR_NEED_DATABASE_URL_MIGRATE_DOC_STORE", "postgres://needed-owner")
+	code, out := run()
+	if want := []string{"demo 16 postgres://own postgres://own", "doc-store 17 postgres://needed-owner postgres://needed"}; code != 1 || !slices.Equal(prepared, want) {
+		t.Fatalf("%d %s, prepared %q", code, out, prepared)
+	}
+	if strings.Contains(out, "postgres://") {
+		t.Errorf("a URL is in the log: %s", out)
+	}
+	_, needed, err := got.Need("doc-store")
+	if err != nil || got.Database != "postgres://own" || needed.Database != "postgres://needed" {
+		t.Errorf("config %q, needed %q %v", got.Database, needed.Database, err)
+	}
+	if _, plain, err := got.Need("plain"); err != nil || plain.Database != "" {
+		t.Errorf("a Gear without stored data: %q %v", plain.Database, err)
+	}
+	g.Databases["plain"] = fakeDatabase{}
+	if code, out := run(); code != 2 || !strings.Contains(out, "plain") {
+		t.Errorf("a database the manifest does not declare: %d %s", code, out)
+	}
+}
+
+func TestHealthReportsTheDatabase(t *testing.T) {
+	down := false
+	gears := []placed{{name: "demo", database: fakeDatabase{down: &down}}}
+	check, err := watch(gears, false, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := httptest.NewServer(mux(testGear(), false, check, slog.New(slog.NewJSONHandler(io.Discard, nil))))
+	defer s.Close()
+	for _, want := range []struct {
+		down bool
+		code int
+		body string
+	}{{false, 200, `{"status":"ok"}`}, {true, 503, `{"status":"failing","problems":["database: gone"]}`}} {
+		down = want.down
+		resp, err := http.Get(s.URL + "/healthz")
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != want.code || strings.TrimSpace(string(b)) != want.body {
+			t.Errorf("down %v: %d %s", want.down, resp.StatusCode, b)
+		}
 	}
 }

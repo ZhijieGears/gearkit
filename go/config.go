@@ -16,20 +16,22 @@ import (
 // Config is a Gear's configuration: a JSON object in the shape of the manifest's config schema. Every Gear
 // reads lazy, the units that load on first use instead of at start-up (launchpad
 // docs/platform/performance.md section 2), and needs, the configs of the Gears it calls by name (Need); the rest
-// of the object is the Gear's own. Models and Needs are not in the object: Models is the directory of the
-// manifest's models, Needs where each Gear of the needs chain has its data and models, set by serve --models,
-// --need-data and --need-models and by launchpad to setup's .gears/models/<Gear> and .gears/data/<Gear>
-// (launchpad docs/platform/gears.md section 3.3).
+// of the object is the Gear's own. Models, Database and Needs are not in the object: Models is the directory of the
+// manifest's models, Database the PostgreSQL URL of the Gear's own role (it holds a password: never log it), Needs
+// where each Gear of the needs chain has its data, models and database. serve sets them from --models, --need-data,
+// --need-models and the environment (Gear.Databases), launchpad to setup's .gears/models/<Gear> and
+// .gears/data/<Gear> and to its own database (launchpad docs/platform/gears.md section 3.3).
 type Config struct {
 	Lazy        []string `json:"lazy,omitempty"`
 	Raw         json.RawMessage
 	Models      string            `json:"-"`
+	Database    string            `json:"-"`
 	Needs       map[string]Needed `json:"-"`
 	needConfigs map[string]json.RawMessage
 }
 
 type Needed struct {
-	Data, Models string
+	Data, Models, Database string
 }
 
 func ParseConfig(b []byte) (Config, error) {
@@ -75,7 +77,7 @@ func (c Config) Need(gear string) (string, Config, error) {
 	if err != nil {
 		return "", Config{}, err
 	}
-	n.Models, n.Needs, n.needConfigs = where.Models, c.Needs, c.needConfigs
+	n.Models, n.Database, n.Needs, n.needConfigs = where.Models, where.Database, c.Needs, c.needConfigs
 	return where.Data, n, nil
 }
 

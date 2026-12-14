@@ -5,8 +5,9 @@
 | 文件夹 | 内容 | 谁用 |
 | --- | --- | --- |
 | `contract/` | 契约片段：几个 Gear 交换结果用的同一种格式，与语言无关（OpenAPI 3.0.3 的 `components`），每种语言从它生成类型；现在有 `docstruct.yaml`（文档结构） | 各 Gear 的契约引用它 |
-| `go/` | Go 模块 `github.com/ZhijieGears/gearkit/go`：单独运行的入口（`serve --socket PATH` 或 `--port N`、`--ui`、`--data DIR`、`--models DIR`、`--need-data GEAR=DIR`、`--need-models GEAR=DIR`、`--fetch`、`--config FILE`、`version`）、配置与加载单位、`/healthz`（装上的数据文件与模型在不在、大小变没变，哪些包可能过期）、`/manifest`、`Gear-Timeout` 头（剩余的时间预算，毫秒，作为请求的截止时间）、生成的服务拒绝的请求统一回 problem（RFC 9457，带 `code` 与 `retryable`）、优雅退出、JSON 日志 | Go 的 Gear |
+| `go/` | Go 模块 `github.com/ZhijieGears/gearkit/go`：单独运行的入口（`serve --socket PATH` 或 `--port N`、`--ui`、`--data DIR`、`--models DIR`、`--need-data GEAR=DIR`、`--need-models GEAR=DIR`、`--fetch`、`--config FILE`、`version`）、配置与加载单位、`/healthz`（装上的数据文件与模型在不在、大小变没变，哪些包可能过期，数据库连不连得上）、`/manifest`、`Gear-Timeout` 头（剩余的时间预算，毫秒，作为请求的截止时间）、生成的服务拒绝的请求统一回 problem（RFC 9457，带 `code` 与 `retryable`）、优雅退出、JSON 日志 | Go 的 Gear |
 | `go/datapack` | 数据包 `.gpk`、照数据包发布的原始文件（编成 WASM 的库）与模型的读写、按清单打开与缓存下载；项目提供的表从 CSV 构建 | 读数据包或模型的 Go 的 Gear |
+| `go/database` | Gear 存的数据：打开自己的 schema、跑迁移、给运行的角色授权、接到 `serve`；只有引入它的 Gear 才链接 pgx 与 goose。`go/database/dbtest` 给测试与基准建各自的库 | 要存数据的 Go 的 Gear |
 | `go/docstruct` | `docstruct.yaml` 的 Go 类型（`Document`、`Page`、`Element`、`Box`、`Span`），读 JSON 时按片段的规则校验；片段原文 `docstruct.Fragment` | 读或写文档结构的 Go 的 Gear |
 | `go/cmd/fragment` | 把片段复制到 Gear 的 `contract/` | 各 Gear 的 `gen/generate.go` |
 | `go/datapack/build` | 数据包构建程序的命令行：取回来源、从存档构建、从 CSV 构建；从钉住的输入可复现地构建原始文件 | 各 Gear 的 `data/build` |
@@ -48,6 +49,33 @@
 - **可能过期**（launchpad `docs/platform/gears.md` 3.3 节）：来源按固定周期发布的表，构建程序写 `Recipe.Updates`（按国家或语言拆开的表在各单位的 `Package.Updates` 里各写各的：每个来源的周期不同），ISO 8601 的时长（只用年、月、周、日：`P1Y`、`P3M`、`P1W`）；它写进包的元数据与清单的 `updates`。包的版本是取回来源的日期，过了这个周期来源多半已经发了新的一期，包就“可能过期”：`datapack.Stale(版本, 周期, 日期)`、`Pack.Stale(日期)`、`Published.Stale(日期)`。没有固定周期的来源不写，永远不算过期；原始文件与模型是上游的版本，不写；构建程序的 `Build` 不能自己设周期。Gear 的回答在 `version` 旁边带 `stale`（`Pack.Stale(time.Now())`），调用方知道答案可能落后；`/healthz` 列出可能过期的包。来源写明内容管到哪一天的（例如一年的节假日只公布到年底），`Build` 把这一天写进元数据的 `covers`（`2026-12-31`），Gear 回答这一天之后的日期时可以据此说明。
 - **只到年或月的日期**：来源只给出年或年月时，表的构建程序取那一年或那个月的第一天，并在构建程序里写明是哪些日期。理由：格式只存日，查询的结果是确定的；在那一年（月）里的日期按变更以后的状态回答，与来源能确定的最早的一天一致；另存精度会让每个调用方都要处理“说不准”的结果，而来源本身给不出更多。
 
+## 存的数据
+
+规则见 launchpad 的 `gears/README.md` 2.2 节：Gear 只碰自己的 schema `gear_<名字>`（名字里的 `-` 换成 `_`），用自己的数据库角色。这里是 gearkit 怎样做。
+
+- **清单**：`database: {postgres: 16, extensions: [vector]}`——能跑的最低主版本（至少 16），迁移里建的扩展。不存数据的不写。
+- **迁移**：`migrations/00001_<做什么>.sql`，goose 的格式，只有 `-- +goose Up`；Gear 的根包导出 `//go:embed migrations/*.sql` 的 `var Migrations embed.FS`。表名不用写 schema：迁移与运行时的 `search_path` 都是 `gear_<名字>, public`。扩展写成 `CREATE EXTENSION IF NOT EXISTS vector SCHEMA public`，几个 Gear 共用一份；不受信任的扩展（vector 1.0.0 就是）只有超级用户能建，迁移的角色不是时，由管理员先在 `public` 里建好，这一句就不做事。
+- **`database.Migrate(ctx, url, gear, role, files)`**：以表的所有者跑还没跑过的文件，再让运行的角色 `role` 读写这个 schema 里现有的与以后的表和序列，别的都没有（`role` 为空或就是所有者时不授权）。版本表是 `migrations.gear_<名字>`。与 launchpad 自己的迁移用同一把建议锁，同一个库上轮流跑。每个文件一条新连接，`SET` 的东西带不到下一个文件；等锁的上限默认 10 秒，`NO TRANSACTION` 的文件也一样，文件里可以用 `SET LOCAL` 另定。
+- **`database.Open(ctx, url, gear)`**：pgx 的连接池，语句 30 秒、等锁 10 秒、事务空闲 60 秒为上限，连接超时 10 秒（URL 里写了就照写的），先 Ping。请求的 `ctx` 传给查询，时间预算用完时查询在服务端也停下。
+- **在 launchpad 里**：它的 `migrate` 调 `database.Migrate`，打开 Gear 时把这个 Gear 的角色的 URL 放进 `Config.Database`；`needs` 链上的放进 `Config.Needs[名字].Database`，`Config.Need` 照样交给被调的 Gear。
+- **单独运行**：`gearkit.Gear` 的 `Databases: map[string]gearkit.Database{"<名字>": database.For(<包>.Migrations)}`，`needs` 链上存数据的 Gear 也各写一项。`serve` 启动时先核对服务端的版本、跑迁移，再打开 Gear。URL 只从环境变量来（参数在进程列表里看得到，URL 带口令），也不记日志：
+
+  | 环境变量 | 什么 |
+  | --- | --- |
+  | `GEAR_DATABASE_URL` | 这个 Gear 的角色；存数据的 Gear 必须给 |
+  | `GEAR_DATABASE_URL_MIGRATE` | 表的所有者，与上面不是同一个角色时给 |
+  | `GEAR_NEED_DATABASE_URL_<名字>`、`GEAR_NEED_DATABASE_URL_MIGRATE_<名字>` | `needs` 链上的 Gear 的；名字大写，`-` 换成 `_` |
+
+- **错误**：查询的错误原样返回，`gearkit.ProblemFor` 分得清（见“错误”）。`/healthz` 每次连一次库，连不上时 503，`problems` 里是 `database: …`。
+- **测试**：`dbtest.New(t, "<名字>", Migrations)` 给这个测试一个迁移好的库，测完删掉；`.URL` 交给 `Config.Database`，角色的权限与正式运行时一样，`.OwnerURL` 是同一个库的管理员。同样的迁移只跑一次，做成模板库，每个测试复制一份（本机约 40 毫秒）。基准这类不是测试的程序用 `dbtest.Create(ctx, "<名字>", Migrations)`，自己调返回的 `drop`；被杀掉没删的，一天以后做新模板时清掉。
+
+  | 环境变量 | 什么 |
+  | --- | --- |
+  | `GEAR_TEST_DATABASE_URL` | 用这台服务器，URL 要是管理员的；不给时用 docker 起一个容器（镜像 `pgvector/pgvector`，版本钉住；本机的随机端口，内存上限 1 GB），留着给以后的运行与别的 Gear 用 |
+  | `GEAR_TEST_POSTGRES` | 容器的主版本：16、17 或 18（默认） |
+
+  容器的服务端关了落盘（`fsync` 等），量写入的性能时要用 `GEAR_TEST_DATABASE_URL` 给一台照正式配置的。
+
 ## 契约片段
 
 - **一处定义**：片段的原文在 `contract/`，字段与规则（含义、取值范围、怎样校验）都写在它里面，这里不重复。每种语言的包带一份原文的副本，测试守着副本与原文一字不差（Go：`go/docstruct/docstruct.yaml`，改了原文跑 `go generate ./docstruct/...`），各语言的类型都对照它：Go 的测试核对每个 schema 的属性、必填与 `json` 标签一致，上限与类型的名字与常量一致。
@@ -71,13 +99,15 @@
 | --- | --- | --- | --- |
 | `gear.invalid_request` | 4xx | 否 | 请求体解不开或不符合契约；`Gear-Timeout` 不合法 |
 | `gear.not_found`、`gear.method_not_allowed` | 404、405 | 否 | 不是契约里的操作 |
-| `gear.timeout` | 504 | 是 | 调用方的时间预算用完了 |
+| `gear.timeout` | 504 | 是 | 调用方的时间预算用完了；数据库里的语句到了时间上限 |
 | `gear.data_missing` | 503 | 否 | 操作要用的数据包没有装上（`datapack.ErrMissing`） |
+| `gear.database_missing` | 503 | 否 | 存数据的 Gear 没有配置数据库（`gearkit.ErrDatabaseMissing`） |
+| `gear.database_unavailable` | 503 | 是 | 连不上数据库、连接断了、服务端在停或在起、连接满了、死锁、等锁超时（`gearkit.ErrDatabaseUnavailable` 或服务端的 SQLSTATE）；原因记进日志，不返回 |
 | `gear.internal` | 500 | 否 | 其余意外；原因记进日志，不返回 |
 
 ## 版本
 
-Go 模块的标签是 `go/vX.Y.Z`。Go 1.27.4；生成的服务来自 ogen v1.27.0。
+Go 模块的标签是 `go/vX.Y.Z`。Go 1.27.5；生成的服务来自 ogen v1.27.0。
 
 ## 许可证
 
