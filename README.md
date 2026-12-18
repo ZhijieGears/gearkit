@@ -9,6 +9,8 @@
 | `go/datapack` | 数据包 `.gpk`、照数据包发布的原始文件（编成 WASM 的库）与模型的读写、按清单打开与缓存下载；项目提供的表从 CSV 构建 | 读数据包或模型的 Go 的 Gear |
 | `go/database` | Gear 存的数据：打开自己的 schema、跑迁移、给运行的角色授权、接到 `serve`；只有引入它的 Gear 才链接 pgx 与 goose。`go/database/dbtest` 给测试与基准建各自的库 | 要存数据的 Go 的 Gear |
 | `go/docstruct` | `docstruct.yaml` 的 Go 类型（`Document`、`Page`、`Element`、`Box`、`Span`），读 JSON 时按片段的规则校验；片段原文 `docstruct.Fragment` | 读或写文档结构的 Go 的 Gear |
+| `go/wasmpool` | 编译一个 WebAssembly 模块（wazero），在有上限的一组实例上跑调用；进程里的池共用一个编译缓存，可以把编出的机器码存进目录，重启后直接读 | 带 WebAssembly 模块的 Go 的 Gear |
+| `go/cmd/wasmcache` | 部署时把给出的模块编进缓存目录 | 部署 |
 | `go/cmd/fragment` | 把片段复制到 Gear 的 `contract/` | 各 Gear 的 `gen/generate.go` |
 | `go/datapack/build` | 数据包构建程序的命令行：取回来源、从存档构建、从 CSV 构建；从钉住的输入可复现地构建原始文件 | 各 Gear 的 `data/build` |
 
@@ -76,6 +78,22 @@
 
   容器的服务端关了落盘（`fsync` 等），量写入的性能时要用 `GEAR_TEST_DATABASE_URL` 给一台照正式配置的。
 
+## WebAssembly
+
+- **池**：`wasmpool.New(wasm, Config)` 编译一次，`Pool.With(ctx, keep, f)` 取一个空闲的实例（没有且不到 `Instances` 个时新建，满了就等到 `ctx` 结束）交给 `f`。`f` 返回错误时实例关掉、下次新建（陷入或调用失败后它的内存什么样都可能），`keep(err)` 为真的除外（模块自己报出、已经恢复的错误）。`Config`：
+  - `Alloc`、`Free`、`FreeSized`：`Instance.Put` 分配并写入、`Release` 释放用的导出，`free(指针)` 或带大小的 `free(指针, 大小)`；模块没有时留空。
+  - `Exports`：`Instance.Func` 给的函数。这些与 `Alloc`、`Free` 在 `New` 时就核对，缺了直接报错。
+  - `Init`：每个新实例在模块的 `_initialize` 之后跑一次，可以把调用之间要留的东西（例如复用的缓冲区）放进 `Instance.State`。
+  - `Host`：除 WASI 以外模块要导入的宿主模块。`System`：给实例系统的时钟与 `crypto/rand`，不给时是 wazero 确定的默认值（固定在 2022 年的时间、可重复的随机数）。`Features`：`api.CoreFeaturesV2` 以外要开的特性，例如用了 WebAssembly 异常的模块要 `experimental.CoreFeaturesExceptionHandling`。
+  - `Cache`：不给时用进程的缓存 `ProcessCache()`；测试给自己的 `OpenCache(dir, log)`。
+- **编译缓存**：进程里所有的池经同一个 `wazero.CompilationCache` 编译，同一个模块在一个进程里只编一次。设了 `GEAR_WASM_CACHE`（一个目录）时编出的机器码还存进这个目录，重启后直接读：formulon.wasm 从约 2.3 秒到约 80 毫秒，hayro、labelize 从约 1.4–1.5 秒到约 50 毫秒；第一次写入与不用缓存一样慢，占的空间是模块的 2.5–4 倍。
+  - **不设就只在内存里**：目录里是进程要执行的机器码，放在哪、哪个账号能写、什么时候清，都是部署的事；开发与测试的运行不该悄悄在共用的位置留下、依赖这样的文件。
+  - **目录必须只属于服务的账号**：启动时目录不在就以 0700 建出；在的话它与它的每个子目录都要属于进程的用户、组与别人不能写，否则 `New` 报错、不启动。上层目录也不要让别的账号能改。
+  - **出问题时照样编对，并记一条警告日志**（`slog`，不让启动失败）：目录写不了时只在内存里缓存；条目坏了（截断、内容出错，wazero 对机器码有 CRC-32，防的是意外，不防篡改）时 wazero 不重编、直接报错，池就在目录里的一个临时子目录重编一次，把新条目换上去，再照常从缓存读；换不上就不经缓存编译。别的 wazero 版本留下的条目，wazero 按头部的版本认出、删掉重编，不算问题。
+  - **怎样存**：wazero（v1.12.0）把条目放在 `<目录>/wazero-<版本>-<架构>-<系统>/<键>`，键是模块、机器码格式与 CPU 特性的 SHA-256；先写临时文件再改名，读到一半的不会被别人看到。几个进程可以共用一个目录。
+  - **部署的责任**：升级（换了 Gear 的版本或 wazero 的版本）时清空这个目录，旧版本的条目不会再被读到、也不会自己消失。
+  - **预热**（可选）：部署时在跑 Gear 的机器上、以服务的账号，在 Gear 的模块里跑 `GEAR_WASM_CACHE=<目录> go run github.com/ZhijieGears/gearkit/go/cmd/wasmcache <模块.wasm>…`（照 Gear 的 `go.mod` 解析，wazero 的版本与 Gear 一样；版本不同的条目在另一个子目录里，用不上），或在程序里调 `Cache.Prepare`；在启动时加载的 Gear 启动一次也就填好了。
+
 ## 契约片段
 
 - **一处定义**：片段的原文在 `contract/`，字段与规则（含义、取值范围、怎样校验）都写在它里面，这里不重复。每种语言的包带一份原文的副本，测试守着副本与原文一字不差（Go：`go/docstruct/docstruct.yaml`，改了原文跑 `go generate ./docstruct/...`），各语言的类型都对照它：Go 的测试核对每个 schema 的属性、必填与 `json` 标签一致，上限与类型的名字与常量一致。
@@ -107,7 +125,7 @@
 
 ## 版本
 
-Go 模块的标签是 `go/vX.Y.Z`。Go 1.27.5；生成的服务来自 ogen v1.27.0。
+Go 模块的标签是 `go/vX.Y.Z`。Go 1.27.5；生成的服务来自 ogen v1.27.0；WebAssembly 跑在 wazero v1.12.0 上。
 
 ## 许可证
 
