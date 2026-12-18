@@ -116,3 +116,11 @@ var tagWasm = module(
 	section(1, functype(nil, nil)),
 	section(13, []byte{0, 0}),
 )
+
+// loopWasm exports spin, an endless loop: loop, br 0 (opcodes of WebAssembly Core Specification 2.0 section 5.4).
+var loopWasm = module(
+	section(1, functype(nil, nil)),
+	section(3, []byte{0}),
+	section(7, export("spin", 0, 0)),
+	section(10, code(0x03, 0x40, 0x0c, 0, 0x0b)),
+)

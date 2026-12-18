@@ -86,6 +86,7 @@
   - `Init`：每个新实例在模块的 `_initialize` 之后跑一次，可以把调用之间要留的东西（例如复用的缓冲区）放进 `Instance.State`。
   - `Host`：除 WASI 以外模块要导入的宿主模块。`System`：给实例系统的时钟与 `crypto/rand`，不给时是 wazero 确定的默认值（固定在 2022 年的时间、可重复的随机数）。`Features`：`api.CoreFeaturesV2` 以外要开的特性，例如用了 WebAssembly 异常的模块要 `experimental.CoreFeaturesExceptionHandling`。
   - `Cache`：不给时用进程的缓存 `ProcessCache()`；测试给自己的 `OpenCache(dir, log)`。
+- **时间预算**：池建的每个运行时都开着 wazero 的 `WithCloseOnContextDone`，调用的 `ctx` 结束（`Gear-Timeout` 用完）时正在跑的 WebAssembly 停下、返回 `ctx` 的错误，那个实例被关掉，不论 `keep` 怎么说，下一次调用用新的；代价是每个循环与函数入口多一次检查，各 Gear 换用这个池时量出来。
 - **编译缓存**：进程里所有的池经同一个 `wazero.CompilationCache` 编译，同一个模块在一个进程里只编一次。设了 `GEAR_WASM_CACHE`（一个目录）时编出的机器码还存进这个目录，重启后直接读：formulon.wasm 从约 2.3 秒到约 80 毫秒，hayro、labelize 从约 1.4–1.5 秒到约 50 毫秒；第一次写入与不用缓存一样慢，占的空间是模块的 2.5–4 倍。
   - **不设就只在内存里**：目录里是进程要执行的机器码，放在哪、哪个账号能写、什么时候清，都是部署的事；开发与测试的运行不该悄悄在共用的位置留下、依赖这样的文件。
   - **目录必须只属于服务的账号**：启动时目录不在就以 0700 建出；在的话它与它的每个子目录都要属于进程的用户、组与别人不能写，否则 `New` 报错、不启动。上层目录也不要让别的账号能改。

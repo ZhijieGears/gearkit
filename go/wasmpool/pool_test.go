@@ -288,3 +288,41 @@ func TestFeatures(t *testing.T) {
 	}
 	_ = p.Close(context.Background())
 }
+
+func TestDeadlineStopsARunningCall(t *testing.T) {
+	var made atomic.Int32
+	p, err := New(loopWasm, Config{
+		Name: "loop", Exports: []string{"spin"}, Instances: 1, Cache: memoryCache(t),
+		Init: func(context.Context, *Instance) error { made.Add(1); return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close(context.Background()) }()
+	var first *Instance
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err = p.With(ctx, func(error) bool { return true }, func(in *Instance) error {
+		first = in
+		_, err := in.Func("spin").Call(ctx)
+		return err
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v, want context.DeadlineExceeded", err)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("the endless loop ran %v past a 50 ms deadline", took)
+	}
+	if err := p.With(context.Background(), nil, func(in *Instance) error {
+		if in == first {
+			t.Error("the stopped instance was used again")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if made.Load() != 2 {
+		t.Errorf("%d instances made, want 2", made.Load())
+	}
+}

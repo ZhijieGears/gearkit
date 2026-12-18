@@ -83,7 +83,9 @@ func (c Config) names() []string {
 }
 
 func newRuntime(ctx context.Context, cc wazero.CompilationCache, features api.CoreFeatures, host func(context.Context, wazero.Runtime) error) (wazero.Runtime, error) {
-	rc := wazero.NewRuntimeConfig().WithCoreFeatures(api.CoreFeaturesV2 | features)
+	// A call stops when its context ends, so that hostile input cannot run past a Gear's time budget (launchpad
+	// docs/platform/gears.md, Gear-Timeout); wazero v1.12.0 then closes the instance's module.
+	rc := wazero.NewRuntimeConfig().WithCoreFeatures(api.CoreFeaturesV2 | features).WithCloseOnContextDone(true)
 	if cc != nil {
 		rc = rc.WithCompilationCache(cc)
 	}
@@ -150,7 +152,7 @@ func (p *Pool) With(ctx context.Context, keep func(error) bool, f func(in *Insta
 		}
 	}
 	err := f(in)
-	if err != nil && (keep == nil || !keep(err)) {
+	if err != nil && (keep == nil || !keep(err) || in.Mod.IsClosed()) {
 		_ = in.Mod.Close(context.Background())
 		<-p.slots
 		return err
