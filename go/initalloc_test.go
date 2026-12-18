@@ -31,6 +31,11 @@ func TestNothingAllocatesAtInit(t *testing.T) {
 	var src strings.Builder
 	src.WriteString("package main\n\nimport (\n")
 	for _, p := range pkgs {
+		// Go 1.27 refuses a program outside the module that imports its internal packages; the packages that use them
+		// initialise them.
+		if strings.Contains(p, "/internal/") {
+			continue
+		}
 		src.WriteString("\t_ \"" + p + "\"\n")
 	}
 	src.WriteString(")\n\nfunc main() {}\n")

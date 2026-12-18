@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/ZhijieGears/gearkit/go/datapack"
+	"github.com/ZhijieGears/gearkit/go/internal/stuck"
 )
 
 func testGear() Gear {
@@ -605,5 +606,24 @@ func TestHealthReportsTheDatabase(t *testing.T) {
 		if resp.StatusCode != want.code || strings.TrimSpace(string(b)) != want.body {
 			t.Errorf("down %v: %d %s", want.down, resp.StatusCode, b)
 		}
+	}
+}
+
+func TestHealthReportsStuckCalls(t *testing.T) {
+	c, _, cancel, done := startUnix(t, testGear(), false)
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	stuck.Add("wasm pool zx", time.Minute, 1)
+	code, body := get(t, c, "/healthz", nil)
+	stuck.Add("wasm pool zx", time.Minute, -1)
+	if want := `{"status":"failing","problems":["wasm pool zx: 1 call still running 1m0s past its deadline"]}` + "\n"; code != 503 || body != want {
+		t.Errorf("a call stuck: %d %q, want 503 %q", code, body, want)
+	}
+	if code, _ := get(t, c, "/healthz", nil); code != 200 {
+		t.Errorf("after the stuck call ended: %d, want 200", code)
 	}
 }

@@ -3,12 +3,16 @@ package wasmpool
 import (
 	"context"
 	"errors"
+	"fmt"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ZhijieGears/gearkit/go/internal/stuck"
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/experimental"
 )
@@ -289,40 +293,174 @@ func TestFeatures(t *testing.T) {
 	_ = p.Close(context.Background())
 }
 
-func TestDeadlineStopsARunningCall(t *testing.T) {
-	var made atomic.Int32
-	p, err := New(loopWasm, Config{
-		Name: "loop", Exports: []string{"spin"}, Instances: 1, Cache: memoryCache(t),
-		Init: func(context.Context, *Instance) error { made.Add(1); return nil },
-	})
+func heldPool(t *testing.T, c Config) (p *Pool, made *atomic.Int32, held *atomic.Bool) {
+	t.Helper()
+	made, held = new(atomic.Int32), new(atomic.Bool)
+	host := func(ctx context.Context, rt wazero.Runtime) error {
+		_, err := rt.NewHostModuleBuilder("env").NewFunctionBuilder().
+			WithFunc(func(context.Context) int32 {
+				if held.Load() {
+					return 1
+				}
+				return 0
+			}).Export("held").Instantiate(ctx)
+		return err
+	}
+	c.Name, c.Exports, c.Instances, c.Host, c.Cache = "held", []string{"spin"}, 1, host, memoryCache(t)
+	c.Init = func(context.Context, *Instance) error { made.Add(1); return nil }
+	p, err := New(heldWasm, c)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = p.Close(context.Background()) }()
-	var first *Instance
+	t.Cleanup(func() {
+		held.Store(false)
+		_ = p.Close(context.Background())
+	})
+	return p, made, held
+}
+
+func spin(ctx context.Context, in *Instance) error {
+	_, err := in.Func("spin").Call(ctx)
+	return err
+}
+
+func keepAll(error) bool { return true }
+
+func TestACallPastItsDeadlineKeepsItsSlotAndCountsAsStuck(t *testing.T) {
+	p, made, held := heldPool(t, Config{StuckAfter: 500 * time.Millisecond})
+	held.Store(true)
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	err = p.With(ctx, func(error) bool { return true }, func(in *Instance) error {
-		first = in
-		_, err := in.Func("spin").Call(ctx)
-		return err
-	})
+	err := p.With(ctx, keepAll, func(in *Instance) error { return spin(ctx, in) })
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("got %v, want context.DeadlineExceeded", err)
 	}
-	if took := time.Since(start); took > 5*time.Second {
-		t.Errorf("the endless loop ran %v past a 50 ms deadline", took)
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("With returned %v after a 50 ms deadline", took)
 	}
-	if err := p.With(context.Background(), nil, func(in *Instance) error {
-		if in == first {
-			t.Error("the stopped instance was used again")
+	if n := p.stuck.Load(); n != 0 {
+		t.Errorf("%d calls stuck before StuckAfter passed, want 0", n)
+	}
+	next, cancelNext := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancelNext()
+	ran := false
+	if err := p.With(next, nil, func(*Instance) error { ran = true; return nil }); !errors.Is(err, context.DeadlineExceeded) || ran {
+		t.Errorf("a call while the only instance still runs: %v, ran %v; want context.DeadlineExceeded without running", err, ran)
+	}
+	for p.stuck.Load() != 1 || !slices.Contains(stuck.Problems(), "wasm pool held: 1 call still running 500ms past its deadline") {
+		if time.Since(start) > 10*time.Second {
+			t.Fatalf("stuck %d, problems %q after %v; want 1 once StuckAfter passed", p.stuck.Load(), stuck.Problems(), time.Since(start))
 		}
-		return nil
-	}); err != nil {
+		time.Sleep(10 * time.Millisecond)
+	}
+	held.Store(false)
+	if err := p.With(context.Background(), nil, func(in *Instance) error { return spin(context.Background(), in) }); err != nil {
 		t.Fatal(err)
 	}
+	if n := p.stuck.Load(); n != 0 || len(stuck.Problems()) != 0 {
+		t.Errorf("stuck %d, problems %q after the call ended; want none", n, stuck.Problems())
+	}
 	if made.Load() != 2 {
-		t.Errorf("%d instances made, want 2", made.Load())
+		t.Errorf("%d instances made, want 2: the abandoned one is not used again", made.Load())
+	}
+}
+
+func TestAnAbandonedCallClosesItsInstanceWhenItEnds(t *testing.T) {
+	p, made, held := heldPool(t, Config{})
+	in := func(ctx context.Context) (used *Instance, err error) {
+		err = p.With(ctx, keepAll, func(in *Instance) error { used = in; return spin(ctx, in) })
+		return used, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	first, err := in(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held.Store(true)
+	short, cancelShort := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancelShort()
+	again, err := in(short)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v, want context.DeadlineExceeded", err)
+	}
+	if again != first {
+		t.Error("a call that ended in time did not keep its instance")
+	}
+	if first.Mod.IsClosed() {
+		t.Error("the abandoned call's instance was closed while the call still ran")
+	}
+	held.Store(false)
+	fresh, err := in(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh == first || !first.Mod.IsClosed() {
+		t.Errorf("after the abandoned call ended: fresh instance %v, abandoned one closed %v; want a new instance and the old closed", fresh != first, first.Mod.IsClosed())
+	}
+	if made.Load() != 2 || p.stuck.Load() != 0 {
+		t.Errorf("%d instances made, %d stuck; want 2 and 0", made.Load(), p.stuck.Load())
+	}
+}
+
+func goroutine() string {
+	b := make([]byte, 64)
+	b = b[:runtime.Stack(b, false)]
+	id, _, _ := strings.Cut(strings.TrimPrefix(string(b), "goroutine "), " ")
+	return id
+}
+
+func TestWithoutADoneChannelTheCallRunsInline(t *testing.T) {
+	p, _ := basicPool(t, Config{})
+	caller, ran := goroutine(), ""
+	if err := p.With(context.Background(), nil, func(*Instance) error { ran = goroutine(); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if ran != caller {
+		t.Errorf("f ran on goroutine %s, want the caller's %s", ran, caller)
+	}
+}
+
+func TestAPanicReachesTheCaller(t *testing.T) {
+	p, _ := basicPool(t, Config{})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	defer func() {
+		if r := recover(); r != "boom" {
+			t.Errorf("recovered %v, want the panic of f", r)
+		}
+	}()
+	_ = p.With(ctx, nil, func(*Instance) error { panic("boom") })
+	t.Error("With returned after f panicked")
+}
+
+// BenchmarkLoop runs calls whose time is all loop iterations, under a deadline as a Gear's calls are: a runtime
+// that checks the context in every loop (wazero's WithCloseOnContextDone) shows in the long call (10 million
+// iterations: 240 ms with it, 2.8 ms without), the cost of a call that may be abandoned at its deadline in the short
+// one (0.5 µs inline, 1.3 µs on its own goroutine).
+func BenchmarkLoop(b *testing.B) {
+	c, err := OpenCache("", nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	p, err := New(countWasm, Config{Name: "count", Exports: []string{"count"}, Instances: 1, Cache: c})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = p.Close(context.Background()) }()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+	defer cancel()
+	for _, n := range []uint64{1, 10_000_000} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			for b.Loop() {
+				if err := p.With(ctx, nil, func(in *Instance) error {
+					_, err := in.Func("count").Call(ctx, n)
+					return err
+				}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

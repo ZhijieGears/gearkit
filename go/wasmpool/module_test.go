@@ -117,10 +117,22 @@ var tagWasm = module(
 	section(13, []byte{0, 0}),
 )
 
-// loopWasm exports spin, an endless loop: loop, br 0 (opcodes of WebAssembly Core Specification 2.0 section 5.4).
-var loopWasm = module(
-	section(1, functype(nil, nil)),
+// heldWasm imports env.held () -> i32 and exports spin, which calls it until it returns 0: loop, call 0, br_if 0
+// (opcodes of WebAssembly Core Specification 2.0 section 5.4). It stands for a call that never ends, such as an
+// endless loop on hostile input, for as long as a test holds it, and lets the test end it afterwards.
+var heldWasm = module(
+	section(1, functype(nil, []byte{i32}), functype(nil, nil)),
+	section(2, cat(name("env"), name("held"), []byte{0, 0})),
+	section(3, []byte{1}),
+	section(7, export("spin", 0, 1)),
+	section(10, code(0x03, 0x40, 0x10, 0, 0x0d, 0, 0x0b)),
+)
+
+// countWasm exports count (i32), a loop that counts its argument down to 0: loop, local.get 0, i32.const 1, i32.sub,
+// local.tee 0, br_if 0 (opcodes of WebAssembly Core Specification 2.0 section 5.4). Its time is all loop iterations.
+var countWasm = module(
+	section(1, functype([]byte{i32}, nil)),
 	section(3, []byte{0}),
-	section(7, export("spin", 0, 0)),
-	section(10, code(0x03, 0x40, 0x0c, 0, 0x0b)),
+	section(7, export("count", 0, 0)),
+	section(10, code(0x03, 0x40, 0x20, 0, 0x41, 1, 0x6b, 0x22, 0, 0x0d, 0, 0x0b)),
 )

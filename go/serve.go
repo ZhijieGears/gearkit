@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/ZhijieGears/gearkit/go/datapack"
+	"github.com/ZhijieGears/gearkit/go/internal/stuck"
 )
 
 const (
@@ -63,6 +64,7 @@ func mux(g Gear, withUI bool, check health, log *slog.Logger) http.Handler {
 		if check != nil {
 			problems, stale = check(r.Context())
 		}
+		problems = append(problems, stuck.Problems()...)
 		status := "ok"
 		if len(problems) > 0 {
 			status = "failing"
