@@ -41,7 +41,8 @@ var extra = []encoding{
 	{"IBM865", []string{"ibm865", "cp865", "865"}},
 }
 
-// aliases are Windows code page names the Encoding Standard does not list for encodings it has.
+// aliases are Windows code page names (https://learn.microsoft.com/en-us/windows/win32/intl/code-page-identifiers)
+// the Encoding Standard does not list for encodings it has.
 var aliases = map[string][]string{
 	"Shift_JIS": {"cp932", "windows-932", "x-ms-cp932"},
 	"GBK":       {"cp936", "ms936", "windows-936"},
@@ -63,7 +64,7 @@ func main() {
 }
 
 func generate(dir string) ([]byte, error) {
-	raw, err := os.ReadFile(filepath.Join(dir, "encodings.json"))
+	raw, err := os.ReadFile(filepath.Join(dir, "encodings.json")) //nolint:gosec // the whatwg directory of the repository
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +120,6 @@ func generate(dir string) ([]byte, error) {
 	}
 	b.WriteString("\t}\n\treturn 0\n}\n\n")
 
-	// Single-byte indexes: 128 code points (two bytes, big-endian, 0 for none) per encoding, in the order of single.
 	b.WriteString("// singleByte holds, for the single-byte encodings in order from IBM866, the code points of bytes 0x80 to 0xFF:\n// two bytes each, big-endian, 0 where the index has none.\nconst singleByte = ")
 	var sb []byte
 	for _, n := range single {
@@ -136,15 +136,18 @@ func generate(dir string) ([]byte, error) {
 			if c > 0xFFFF {
 				return nil, fmt.Errorf("%s: pointer %d beyond the BMP", n, p)
 			}
-			sb = append(sb, byte(c>>8), byte(c))
+			sb = append(sb, bigEndian(c, 2)...)
 		}
 	}
 	b.WriteString(strconv.Quote(string(sb)) + "\n\n")
 	fmt.Fprintf(&b, "const firstSingleByte, lastSingleByte = %s, %s\n\n", ident(single[0]), ident(single[len(single)-1]))
 
 	for _, t := range []struct{ name, file string }{
-		{"gb18030Index", "index-gb18030.txt"}, {"jis0208Index", "index-jis0208.txt"},
-		{"jis0212Index", "index-jis0212.txt"}, {"eucKRIndex", "index-euc-kr.txt"}, {"big5Index", "index-big5.txt"},
+		{"gb18030Index", "index-gb18030.txt"},
+		{"jis0208Index", "index-jis0208.txt"},
+		{"jis0212Index", "index-jis0212.txt"},
+		{"eucKRIndex", "index-euc-kr.txt"},
+		{"big5Index", "index-big5.txt"},
 	} {
 		idx, err := readIndex(filepath.Join(dir, t.file))
 		if err != nil {
@@ -160,10 +163,7 @@ func generate(dir string) ([]byte, error) {
 		var s []byte
 		for p := first; p <= last; p++ {
 			c := idx[p]
-			if width == 3 {
-				s = append(s, byte(c>>16))
-			}
-			s = append(s, byte(c>>8), byte(c))
+			s = append(s, bigEndian(c, width)...)
 		}
 		fmt.Fprintf(&b, "// %s holds whatwg/%s from pointer %d to %d, %d bytes (big-endian) a code point, 0 where it has none.\n", t.name, t.file, first, last, width)
 		fmt.Fprintf(&b, "const %s, %sFirst, %sWidth = %s, %d, %d\n\n", t.name, t.name, t.name, strconv.Quote(string(s)), first, width)
@@ -176,10 +176,19 @@ func generate(dir string) ([]byte, error) {
 	b.WriteString("// gb18030Ranges holds whatwg/index-gb18030-ranges.txt: pointer and code point, four bytes each (big-endian), per\n// entry in order.\nconst gb18030Ranges = ")
 	var rs []byte
 	for _, r := range ranges {
-		rs = append(rs, byte(r[0]>>24), byte(r[0]>>16), byte(r[0]>>8), byte(r[0]), byte(r[1]>>24), byte(r[1]>>16), byte(r[1]>>8), byte(r[1]))
+		rs = append(append(rs, bigEndian(r[0], 4)...), bigEndian(r[1], 4)...)
 	}
 	b.WriteString(strconv.Quote(string(rs)) + "\n")
 	return format.Source(b.Bytes())
+}
+
+//nolint:gosec // the bytes take v apart: code points are below U+110000 and pointers below 1237576 (index gb18030 ranges code point, https://encoding.spec.whatwg.org/#index-gb18030-ranges-code-point)
+func bigEndian(v, n int) []byte {
+	out := make([]byte, n)
+	for i := range n {
+		out[n-1-i] = byte(v >> (8 * i))
+	}
+	return out
 }
 
 func ident(name string) string {
@@ -212,7 +221,8 @@ func ident(name string) string {
 	return n
 }
 
-// readIndex reads an index file: lines of pointer, code point (0x hex) and a comment; # starts a comment line.
+// readIndex reads an index file: lines of pointer, code point (0x hex) and a comment; # starts a comment line
+// (https://encoding.spec.whatwg.org/#indexes).
 func readIndex(path string) (map[int]int, error) {
 	f, err := os.Open(path) //nolint:gosec // a file of the repository
 	if err != nil {

@@ -80,7 +80,6 @@ func TestEveryLabel(t *testing.T) {
 	}
 }
 
-// readIndex reads whatwg/index-<name>.txt: pointer to code point.
 func readIndex(t *testing.T, name string) map[int]rune {
 	t.Helper()
 	f, err := os.Open(filepath.Join("whatwg", "index-"+name+".txt"))
@@ -103,7 +102,7 @@ func readIndex(t *testing.T, name string) map[int]rune {
 	return idx
 }
 
-// Every byte of every single-byte encoding decodes as its index says, and bytes it has no code point for are U+FFFD.
+// Every byte of every single-byte encoding decodes as its index (go/charset/whatwg/encodings.json lists them) says, and bytes it has no code point for are U+FFFD.
 func TestSingleByteIndexes(t *testing.T) {
 	for e := firstSingleByte; e <= lastSingleByte; e++ {
 		name := strings.ToLower(e.Name())
@@ -235,7 +234,7 @@ func TestMultiByteIndexes(t *testing.T) {
 	}
 }
 
-// The four-byte sequences of gb18030 at the start of every range of whatwg/index-gb18030-ranges.txt, one before the
+// The four-byte sequences of gb18030 at the start of every range of go/charset/whatwg/index-gb18030-ranges.txt, one before the
 // next, and the ones the standard handles on their own.
 func TestGB18030Ranges(t *testing.T) {
 	ranges := readIndex(t, "gb18030-ranges")
@@ -258,20 +257,20 @@ func TestGB18030Ranges(t *testing.T) {
 	}
 }
 
-// Malformed input, from the algorithms of the Encoding Standard sections named.
+// Malformed input, from the algorithms of https://encoding.spec.whatwg.org/ in the sections named.
 func TestMalformed(t *testing.T) {
 	for _, c := range []struct {
 		e    Encoding
 		in   string
 		want string
 	}{
-		// 8.1.1: one U+FFFD per maximal subpart.
+		// Section 8.1.1: one U+FFFD per maximal subpart.
 		{UTF8, "\xE2\x82A", "\uFFFDA"},
 		{UTF8, "\xF0\x80\x80", "\uFFFD\uFFFD\uFFFD"},
 		{UTF8, "\xED\xA0\x80", "\uFFFD\uFFFD\uFFFD"},
 		{UTF8, "\xF4\x8F\xBF\xBF\xF4\x90", "\U0010FFFF\uFFFD\uFFFD"},
 		{UTF8, "a\xF0\x9F\x98", "a\uFFFD"},
-		// 10.2.1: a non-digit fourth byte restores the second, third and fourth.
+		// Section 10.2.1: a non-digit fourth byte restores the second, third and fourth.
 		{GB18030, "\x81\x30\x81A", "\uFFFD0\u4E04"},
 		{GB18030, "\x81\x30\x81\x20", "\uFFFD0\uFFFD "},
 		{GB18030, "\x81\x30", "\uFFFD"},
@@ -279,24 +278,24 @@ func TestMalformed(t *testing.T) {
 		{GB18030, "\x80\xFF", "\u20AC\uFFFD"},
 		{GB18030, "\xA6\xD9\xA8\xBC\xFE\x59 \x81\x35\xF4\x37", "\uFE10\u1E3F\u9FB4 \uE7C7"},
 		{GBK, "\xAA\xA1\xF8\xA1\xA1\x40", "\uE000\uE234\uE4C6"},
-		// 11.1.1, 14.1.1: an ASCII trail byte is restored.
+		// Section 11.1.1, 14.1.1: an ASCII trail byte is restored.
 		{Big5, "\x88\x62\x88\x64", "\u00CA\u0304\u00CA\u030C"},
 		{Big5, "\x81A", "\uFFFDA"},
 		{Big5, "\x81", "\uFFFD"},
 		{EUCKR, "\xC9A", "\uFFFDA"},
-		// 13.3.1: the user-defined area, half-width katakana, 0x80.
+		// Section 13.3.1: the user-defined area, half-width katakana, 0x80.
 		{ShiftJIS, "\x82\xA0\xF0\x40\xF9\xFC\xB1\x80", "\u3042\uE000\uE757\uFF71\u0080"},
 		{ShiftJIS, "\xA0\xFD", "\uFFFD\uFFFD"},
-		// 13.1.1.
+		// Section 13.1.1.
 		{EUCJP, "\x8E\xB1\x8F\xA1A", "\uFF71\uFFFDA"},
 		{EUCJP, "\x8F", "\uFFFD"},
-		// 13.2.1: two escapes in a row are an error; an unknown escape is restored; a trail at the end is an error.
+		// Section 13.2.1: two escapes in a row are an error; an unknown escape is restored; a trail at the end is an error.
 		{ISO2022JP, "\x1B(B\x1B(Ja\\~", "\uFFFDa\u00A5\u203E"},
 		{ISO2022JP, "\x1B(Xa", "\uFFFD(Xa"},
 		{ISO2022JP, "\x1B$B\x30", "\uFFFD"},
 		{ISO2022JP, "\x1B(I\x31\x0E", "\uFF71\uFFFD"},
 		{ISO2022JP, "\x1B$B\x30\x1B(Ba", "\uFFFDa"},
-		// 14.2.1: unpaired surrogates and an odd byte.
+		// Section 14.2.1: unpaired surrogates and an odd byte.
 		{UTF16LE, "\x00\xD8A\x00", "\uFFFDA"},
 		{UTF16BE, "\xDC\x00\x00A\x00", "\uFFFDA\uFFFD"},
 		{UTF16BE, "\xD8\x3D\xDE\x00", "\U0001F600"},
@@ -315,7 +314,7 @@ func TestMalformed(t *testing.T) {
 	}
 }
 
-// A decoder fed one byte at a time gives what it gives for the whole input, for text and for noise.
+// A decoder fed one byte at a time (transform.Reader of golang.org/x/text v0.45.0 over iotest.OneByteReader) gives what it gives for the whole input, for text and for noise.
 func TestStreamingMatchesWhole(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
 	for e := Encoding(1); e <= lastEncoding; e++ {
@@ -343,7 +342,7 @@ func TestStreamingMatchesWhole(t *testing.T) {
 	}
 }
 
-// What every encoder writes decodes back to the text (the round trip of golang.org/x/text's encoders through the
+// What every encoder writes decodes back to the text (the round trip of golang.org/x/text v0.45.0 encoders through the
 // standard's decoders).
 func TestEncodersRoundTrip(t *testing.T) {
 	texts := map[Encoding]string{
@@ -380,7 +379,7 @@ func TestSniff(t *testing.T) {
 	}
 }
 
-// Decode keeps mail's rules: US-ASCII with 8-bit bytes, unknown labels and UTF-8 under a legacy label.
+// Decode keeps mail's rules (RFC 2046 section 4.1.2): US-ASCII with 8-bit bytes, unknown labels and UTF-8 under a legacy label.
 func TestDecode(t *testing.T) {
 	for _, c := range []struct {
 		label, in, want string

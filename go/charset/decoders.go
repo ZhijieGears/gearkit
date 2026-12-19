@@ -17,7 +17,7 @@ const replacementChar = utf8.RuneError
 
 func put(dst []byte, n int, r rune) int {
 	if r < utf8.RuneSelf {
-		dst[n] = byte(r)
+		dst[n] = byte(r) //nolint:gosec // r < utf8.RuneSelf (0x80)
 		return n + 1
 	}
 	return n + utf8.EncodeRune(dst[n:], r)
@@ -125,7 +125,7 @@ func (d *singleByteDecoder) Transform(dst, src []byte, _ bool) (nDst, nSrc int, 
 }
 
 // shortOrEnd handles a sequence cut by the end of src: more is asked for, or at the end of the input it is one
-// error (the decoders' handling of end-of-queue with a pending lead).
+// error (end-of-queue with a pending lead in the decoders of https://encoding.spec.whatwg.org/).
 func shortOrEnd(dst []byte, nDst, nSrc, rest int, atEOF bool) (int, int, error) {
 	if !atEOF {
 		return nDst, nSrc, transform.ErrShortSrc
@@ -133,8 +133,8 @@ func shortOrEnd(dst []byte, nDst, nSrc, rest int, atEOF bool) (int, int, error) 
 	return put(dst, nDst, replacementChar), nSrc + rest, nil
 }
 
-// errorRestoringASCII is the decoders' error after a lead byte: the trail byte is restored when it is ASCII and
-// consumed otherwise.
+// errorRestoringASCII is the error after a lead byte in the decoders of https://encoding.spec.whatwg.org/: the trail byte is restored when it
+// is ASCII and consumed otherwise.
 func errorRestoringASCII(dst []byte, nDst, nSrc int, trail byte) (int, int) {
 	if trail < 0x80 {
 		return put(dst, nDst, replacementChar), nSrc + 1
@@ -248,7 +248,7 @@ func gb18030RangesCodePoint(p int) rune {
 	}
 	i := lo * 8
 	cp := rune(gb18030Ranges[i+4])<<24 | rune(gb18030Ranges[i+5])<<16 | rune(gb18030Ranges[i+6])<<8 | rune(gb18030Ranges[i+7])
-	return cp + rune(p-rangePointer(lo))
+	return cp + rune(p-rangePointer(lo)) //nolint:gosec // p <= 1237575 here (index gb18030 ranges code point)
 }
 
 func rangePointer(k int) int {
@@ -538,7 +538,6 @@ func (d *iso2022JPDecoder) Transform(dst, src []byte, atEOF bool) (nDst, nSrc in
 				}
 			}
 			if next == 255 {
-				// Escape start or escape state with any other byte: restore it, error.
 				d.output = false
 				d.state = d.out
 				nDst = put(dst, nDst, replacementChar)
@@ -553,7 +552,7 @@ func (d *iso2022JPDecoder) Transform(dst, src []byte, atEOF bool) (nDst, nSrc in
 			nSrc += 3
 			continue
 		}
-		var r rune
+		r := rune(-1)
 		switch d.state {
 		case jpASCII:
 			if c <= 0x7F && c != 0x0E && c != 0x0F {
@@ -583,11 +582,13 @@ func (d *iso2022JPDecoder) Transform(dst, src []byte, atEOF bool) (nDst, nSrc in
 		case jpTrail:
 			d.state = jpLead
 			if c >= 0x21 && c <= 0x7E {
-				r = indexAt(jis0208Index, jis0208IndexFirst, jis0208IndexWidth, (int(d.lead)-0x21)*94+int(c)-0x21)
+				if cp := indexAt(jis0208Index, jis0208IndexFirst, jis0208IndexWidth, (int(d.lead)-0x21)*94+int(c)-0x21); cp != 0 {
+					r = cp
+				}
 			}
 		}
 		d.output = false
-		if r == 0 && !(c == 0 && (d.state == jpASCII || d.state == jpRoman)) {
+		if r < 0 {
 			r = replacementChar
 		}
 		nDst = put(dst, nDst, r)
@@ -718,7 +719,7 @@ func base64Value(c byte) (uint32, bool) {
 	return 0, false
 }
 
-// endRun closes a base64 run: leftover bits or a pending high surrogate are malformed.
+// endRun closes a base64 run: leftover bits or a pending high surrogate are malformed (RFC 2152).
 func (d *utf7Decoder) endRun(dst []byte, n int) int {
 	if d.bits != 0 || d.highSurrog != 0 {
 		n = put(dst, n, replacementChar)
@@ -758,7 +759,7 @@ func (d *utf7Decoder) Transform(dst, src []byte, atEOF bool) (nDst, nSrc int, er
 				d.nbits += 6
 				if d.nbits >= 16 {
 					d.nbits -= 16
-					nDst = d.unit(dst, nDst, rune(d.bits>>d.nbits))
+					nDst = d.unit(dst, nDst, rune(d.bits>>d.nbits)) //nolint:gosec // 16 bits: bits holds at most 21 (RFC 2152 modified base64)
 					d.bits &= 1<<d.nbits - 1
 				}
 				nSrc++

@@ -22,11 +22,10 @@ import (
 	"golang.org/x/text/transform"
 )
 
-// Encoding is one encoding; the zero value is none.
 type Encoding uint8
 
-// Name is the encoding's name as the Encoding Standard spells it ("UTF-8", "Shift_JIS", "gb18030"), or the IANA
-// registry's for the extra ones.
+// Name is the encoding's name as whatwg/encodings.json spells it ("UTF-8", "Shift_JIS", "gb18030"), or the IANA
+// registry's for the extra ones (https://www.iana.org/assignments/character-sets/).
 func (e Encoding) Name() string {
 	if e == 0 || e > lastEncoding {
 		return ""
@@ -84,8 +83,8 @@ func Sniff(b []byte) (Encoding, int) {
 	return 0, 0
 }
 
-// NewDecoder gives a transformer from e to UTF-8 that turns every malformed sequence into U+FFFD as the standard's
-// decoder for e does, whatever the chunks it is fed. It does not strip a byte order mark: Sniff finds one. For the
+// NewDecoder gives a transformer from e to UTF-8 that turns every malformed sequence into U+FFFD as the decoder for e
+// of https://encoding.spec.whatwg.org/ does, whatever the chunks it is fed. It does not strip a byte order mark: Sniff finds one. For the
 // replacement encoding it gives one U+FFFD for any input, nothing for none.
 func (e Encoding) NewDecoder() transform.Transformer {
 	switch {
@@ -128,7 +127,7 @@ func (e Encoding) NewDecoder() transform.Transformer {
 // replacement and UTF-7. A rune e cannot hold is an error (encoding.ErrInvalidUTF8 aside, x/text reports
 // encoding.RepertoireError).
 func (e Encoding) NewEncoder() *encoding.Encoder {
-	switch e {
+	switch e { //nolint:exhaustive // the rest are in xtext
 	case UTF8:
 		return encoding.Nop.NewEncoder()
 	case UTF16BE:
@@ -146,9 +145,10 @@ func (e Encoding) NewEncoder() *encoding.Encoder {
 	return nil
 }
 
-// BOM gives the byte order mark a writer puts first in e, nil when e has none.
+// BOM gives the byte order mark a writer puts first in e (U+FEFF encoded, Unicode 16.0 section 23.8), nil when e has
+// none.
 func (e Encoding) BOM() []byte {
-	switch e {
+	switch e { //nolint:exhaustive // only Unicode encodings and gb18030 encode U+FEFF as a mark
 	case UTF8:
 		return []byte{0xEF, 0xBB, 0xBF}
 	case UTF16BE:
@@ -168,7 +168,7 @@ func (e Encoding) BOM() []byte {
 // ASCIICompatible says bytes 0x00 to 0x7F stand for ASCII on their own in e, so that a parser may look for ASCII
 // delimiters in the raw bytes: false for UTF-16, UTF-32, UTF-7, ISO-2022-JP and replacement.
 func (e Encoding) ASCIICompatible() bool {
-	switch e {
+	switch e { //nolint:exhaustive // the others are the ASCII-compatible ones
 	case 0, UTF16BE, UTF16LE, UTF32LE, UTF32BE, UTF7, ISO2022JP, Replacement:
 		return false
 	}
@@ -176,7 +176,7 @@ func (e Encoding) ASCIICompatible() bool {
 }
 
 func (e Encoding) xtext() encoding.Encoding {
-	switch e {
+	switch e { //nolint:exhaustive // x/text v0.45.0 has no replacement or UTF-7 encoder; UTF-8, UTF-16 and UTF-32 are set apart
 	case IBM866:
 		return charmap.CodePage866
 	case ISO8859_2:
@@ -271,20 +271,20 @@ func (e Encoding) xtext() encoding.Encoding {
 	return nil
 }
 
-// Problem says what went wrong reading a text.
 type Problem uint8
 
 const (
-	// Fine: the text read as declared.
 	Fine Problem = iota
-	// Unknown: no encoding has the label, or it is the replacement encoding; the bytes were read as Fallback reads them.
+	// Unknown: no encoding has the label, or it is the replacement encoding of https://encoding.spec.whatwg.org/#replacement; the bytes were
+	// read as Fallback reads them.
 	Unknown
-	// Invalid: the bytes are not valid in the declared encoding; malformed sequences became U+FFFD, or the bytes
-	// were valid UTF-8 under a legacy label and were read as UTF-8 (Mislabeled).
+	// Invalid: the bytes are not valid in the declared encoding; malformed sequences became U+FFFD (the error mode
+	// replacement of https://encoding.spec.whatwg.org/#decode), or the bytes were valid UTF-8 under a legacy label and were read as UTF-8.
 	Invalid
 )
 
-// Decode gives a complete text b declared in the charset label as UTF-8, with the rules mail software needs:
+// Decode gives a complete text b declared in the charset label as UTF-8, with the rules mail software needs (RFC 2046
+// section 4.1.2 for US-ASCII):
 // US-ASCII text with 8-bit bytes and text of an unknown label are read as Fallback reads them; UTF-8 under a legacy
 // label (Mislabeled) is read as UTF-8; a leading byte order mark is kept as U+FEFF (a message declares its charset).
 func Decode(label string, b []byte) (string, Problem) {
@@ -308,15 +308,14 @@ func Decode(label string, b []byte) (string, Problem) {
 		s, _ := Fallback(b)
 		return s, Invalid
 	}
-	// U+FFFD in the text that the bytes did not spell (as UTF-8) is a malformed sequence.
 	if strings.Count(string(out), "\uFFFD") > strings.Count(string(b), "\uFFFD") {
 		return string(out), Invalid
 	}
 	return string(out), Fine
 }
 
-// Fallback reads bytes of no known charset: UTF-8 when valid, else windows-1252 (the Encoding Standard's default for
-// legacy single-byte content); the bool says UTF-8 was taken.
+// Fallback reads bytes of no known charset: UTF-8 when valid, else windows-1252 (the default for legacy content of
+// https://html.spec.whatwg.org/multipage/parsing.html#determining-the-character-encoding); the bool says UTF-8 was taken.
 func Fallback(b []byte) (string, bool) {
 	if utf8.Valid(b) {
 		return string(b), true
@@ -325,7 +324,7 @@ func Fallback(b []byte) (string, bool) {
 	return string(out), false
 }
 
-// Mislabeled says bytes declared in the legacy encoding e are UTF-8: valid UTF-8 (when complete is false, b may end
+// Mislabeled says bytes declared in the legacy encoding e are UTF-8 (RFC 3629): valid UTF-8 (when complete is false, b may end
 // inside a sequence: it is a prefix of the text) with at least two lead bytes of multi-byte sequences. Writers often
 // send UTF-8 under their default legacy label, while legacy text that happens to be valid UTF-8 with two such
 // sequences is rare (none of mail's 22 legacy-charset test texts, tests/cases/read-messages.json of the mail Gear).
@@ -349,7 +348,6 @@ func Mislabeled(e Encoding, b []byte, complete bool) bool {
 	return multi >= 2
 }
 
-// trimPartialRune cuts an incomplete UTF-8 sequence at the end of b.
 func trimPartialRune(b []byte) []byte {
 	for i := 1; i <= 3 && i <= len(b); i++ {
 		c := b[len(b)-i]
