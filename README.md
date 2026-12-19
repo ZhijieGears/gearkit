@@ -9,6 +9,7 @@
 | `go/datapack` | 数据包 `.gpk`、照数据包发布的原始文件（编成 WASM 的库）与模型的读写、按清单打开与缓存下载；项目提供的表从 CSV 构建 | 读数据包或模型的 Go 的 Gear |
 | `go/database` | Gear 存的数据：打开自己的 schema、跑迁移、给运行的角色授权、接到 `serve`；只有引入它的 Gear 才链接 pgx 与 goose。`go/database/dbtest` 给测试与基准建各自的库 | 要存数据的 Go 的 Gear |
 | `go/docstruct` | `docstruct.yaml` 的 Go 类型（`Document`、`Page`、`Element`、`Box`、`Span`），读 JSON 时按片段的规则校验；片段原文 `docstruct.Fragment` | 读或写文档结构的 Go 的 Gear |
+| `go/charset` | 按 WHATWG Encoding Standard 的标签与解码算法把各种字符集流式解成 UTF-8（另加 UTF-7、UTF-32 与 DOS 代码页），BOM 嗅探，声明的标签错了时的规则；编码经 golang.org/x/text | 读带字符集的文字的 Go 的 Gear（mail、tablefile） |
 | `go/wasmpool` | 编译一个 WebAssembly 模块（wazero），在有上限的一组实例上跑调用；进程里的池共用一个编译缓存，可以把编出的机器码存进目录，重启后直接读 | 带 WebAssembly 模块的 Go 的 Gear |
 | `go/cmd/wasmcache` | 部署时把给出的模块编进缓存目录 | 部署 |
 | `go/cmd/fragment` | 把片段复制到 Gear 的 `contract/` | 各 Gear 的 `gen/generate.go` |
@@ -77,6 +78,15 @@
   | `GEAR_TEST_POSTGRES` | 容器的主版本：16、17 或 18（默认） |
 
   容器的服务端关了落盘（`fsync` 等），量写入的性能时要用 `GEAR_TEST_DATABASE_URL` 给一台照正式配置的。
+
+## 字符集
+
+几个 Gear 读的文字带声明或要探测的字符集（邮件的 `charset`、CSV 文件），同一份字节在每个 Gear 里要读成同样的文字，所以解码只在 `go/charset` 一处。
+
+- **按 WHATWG Encoding Standard**（[encoding.spec.whatwg.org](https://encoding.spec.whatwg.org/)，浏览器读网页的同一套规则）：标签到编码的对照、每种编码的解码算法与索引都照它；`go/charset/whatwg/` 是它的 `encodings.json` 与全部索引文件（2024-09-18 版，CC BY 4.0，© WHATWG），`go generate ./charset/...` 由它们生成 `tables.go`（编码、标签与索引都是常量，包初始化时不分配）。测试逐个指针核对每张索引（单字节的每个字节，GBK、gb18030、Big5、EUC-KR、Shift_JIS、EUC-JP、ISO-2022-JP 的每个双字节组合，gb18030 每段四字节范围的起点）。
+- **为什么不直接用 golang.org/x/text 的解码器**：v0.45.0 与标准有几千处不同：gb18030 的 GB 18030-2022 竖排符号与部首、用户自定义区与 7457 号指针，Shift_JIS 的用户自定义区与 ASCII 尾字节的处理，Big5 的四个组合字符，ISO-8859 与 windows-125x 里索引给了码点的 0x80–0x9F 字节；它们都成了 U+FFFD。编码（写出）仍用 x/text：它对标准里有的字都编得出来，往返由测试守着。
+- **流式**：`Encoding.NewDecoder()` 是 `transform.Transformer`，按块喂与整段喂的结果一样（测试一字节一字节地喂）；坏的序列照标准成为 U+FFFD，UTF-8 每个最大的坏子段一个。另有标准之外的 UTF-7（RFC 2152）、UTF-32 与 IBM 的 DOS 代码页（437、850、852、855、858、860、862、863、865）及 Windows 代码页名（cp932、cp936）。
+- **规则**：`Lookup` 按标签找编码（`us-ascii` 照标准是 windows-1252）；`Sniff` 读 BOM（UTF-8、UTF-16、UTF-32 与 gb18030 的 `84 31 95 33`）；`Mislabeled` 判断声明成旧字符集的字节其实是 UTF-8（合法的 UTF-8，至少两个多字节序列的首字节；可以只看开头一段）；`Decode` 是整段文字的读法：US-ASCII 里有 8 位字节、标签不认识时按 `Fallback`（合法的 UTF-8 就当 UTF-8，否则 windows-1252），声明错成旧字符集的 UTF-8 按 UTF-8 读，并报出 `Invalid` 或 `Unknown`；`CodePage` 把 Windows 代码页号换成标签。
 
 ## WebAssembly
 
