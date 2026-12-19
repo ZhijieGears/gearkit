@@ -342,6 +342,41 @@ func TestStreamingMatchesWhole(t *testing.T) {
 	}
 }
 
+// Cutting the bytes of an ASCII-compatible encoding at CharLen's boundaries and decoding each piece on its own gives
+// the whole input's text (what a parser of raw bytes relies on, ./README.md section 字符集).
+func TestCharLen(t *testing.T) {
+	rng := rand.New(rand.NewPCG(3, 4))
+	for e := Encoding(1); e <= lastEncoding; e++ {
+		if !e.ASCIICompatible() {
+			continue
+		}
+		for range 200 {
+			b := make([]byte, rng.IntN(32))
+			for i := range b {
+				b[i] = byte(rng.IntN(256))
+				if rng.IntN(3) == 0 {
+					b[i] = "\\|,\"0@~"[rng.IntN(7)]
+				}
+			}
+			var pieces strings.Builder
+			for i := 0; i < len(b); {
+				n := e.CharLen(b[i:], true)
+				if n < 1 || i+n > len(b) || n > 1 && b[i] < 0x80 {
+					t.Fatalf("%s % X at %d: CharLen %d", e, b, i, n)
+				}
+				pieces.WriteString(decode(t, e, b[i:i+n]))
+				i += n
+			}
+			if whole := decode(t, e, b); pieces.String() != whole {
+				t.Fatalf("%s % X: pieces %q, whole %q", e, b, pieces.String(), whole)
+			}
+		}
+	}
+	if ShiftJIS.CharLen([]byte{0x83}, false) != 0 || ShiftJIS.CharLen([]byte{0x83, 0x5C}, false) != 2 {
+		t.Error("Shift_JIS CharLen")
+	}
+}
+
 // What every encoder writes decodes back to the text (the round trip of golang.org/x/text v0.45.0 encoders through the
 // standard's decoders).
 func TestEncodersRoundTrip(t *testing.T) {

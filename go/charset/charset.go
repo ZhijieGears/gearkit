@@ -92,18 +92,10 @@ func (e Encoding) NewDecoder() transform.Transformer {
 		return &utf8Decoder{}
 	case e >= firstSingleByte && e <= lastSingleByte:
 		return &singleByteDecoder{table: singleByte[int(e-firstSingleByte)*256:][:256]}
-	case e == GBK || e == GB18030:
-		return &gb18030Decoder{}
-	case e == Big5:
-		return &big5Decoder{}
-	case e == EUCJP:
-		return &eucJPDecoder{}
+	case e.step() != nil:
+		return steps{step: e.step()}
 	case e == ISO2022JP:
 		return &iso2022JPDecoder{}
-	case e == ShiftJIS:
-		return &shiftJISDecoder{}
-	case e == EUCKR:
-		return &eucKRDecoder{}
 	case e == Replacement:
 		return &replacementDecoder{}
 	case e == UTF16BE || e == UTF16LE:
@@ -121,6 +113,46 @@ func (e Encoding) NewDecoder() transform.Transformer {
 		return x.NewDecoder()
 	}
 	return nil
+}
+
+func (e Encoding) step() step {
+	switch e { //nolint:exhaustive // the multi-byte encodings that keep no state between characters
+	case GBK, GB18030:
+		return gb18030Step
+	case Big5:
+		return big5Step
+	case EUCJP:
+		return eucJPStep
+	case ShiftJIS:
+		return shiftJISStep
+	case EUCKR:
+		return eucKRStep
+	}
+	return nil
+}
+
+// CharLen gives the bytes the decoder for the ASCII-compatible encoding e reads as the character at the start of b
+// (see ASCIICompatible), 0 when b ends inside it and atEOF is false; 1 for a byte below 0x80, which stands for itself,
+// and for every byte of the single-byte encodings. A parser
+// that looks for ASCII delimiters in raw bytes steps over the multi-byte encodings' characters with it, since their
+// trail bytes may be ASCII values (0x5C, 0x7C in Shift_JIS, Big5 and GBK: index-jis0208.txt, index-big5.txt and
+// index-gb18030.txt at https://encoding.spec.whatwg.org/). 1 for the other encodings.
+func (e Encoding) CharLen(b []byte, atEOF bool) int {
+	if len(b) == 0 {
+		return 0
+	}
+	if b[0] < 0x80 {
+		return 1
+	}
+	s := e.step()
+	if e == UTF8 {
+		s = utf8Step
+	}
+	if s == nil {
+		return 1
+	}
+	_, _, n := s(b, atEOF)
+	return n
 }
 
 // NewEncoder gives an encoder from UTF-8 to e (golang.org/x/text v0.45.0), nil for the encodings no one writes:
